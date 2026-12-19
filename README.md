@@ -550,6 +550,11 @@ immich-analyze \
   --retry-delay-seconds 15
 ```
 
+A batch finishes the remaining assets after an individual failure, then exits
+with status 1 if any asset failed. Skips are not failures. `--no-final-output`
+hides the detailed report, not the exit status. In combined mode, the initial
+batch reports failures and monitoring continues.
+
 **Batch Processing Without Final Results Output**
 ```bash
 immich-analyze \

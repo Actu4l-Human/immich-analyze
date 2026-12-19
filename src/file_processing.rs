@@ -159,6 +159,15 @@ pub async fn process_asset(
     Ok(analysis)
 }
 
+const fn is_skipped(error: &ImageAnalysisError) -> bool {
+    matches!(
+        error,
+        ImageAnalysisError::AlreadyProcessed { .. }
+            | ImageAnalysisError::InvalidUuid { .. }
+            | ImageAnalysisError::AssetNotFound { .. }
+    )
+}
+
 pub async fn process_files_concurrently(
     assets: Vec<AssetRef>,
     ctx: &ProcessingContext,
@@ -179,29 +188,15 @@ pub async fn process_files_concurrently(
                 .set_message(&rust_i18n::t!("progress.processing", filename = filename));
 
             let result = process_asset(ctx, asset_id).await;
+            let mut display = progress_clone.lock().await;
             match &result {
-                Err(
-                    ImageAnalysisError::AlreadyProcessed { .. }
-                    | ImageAnalysisError::InvalidUuid { .. }
-                    | ImageAnalysisError::AssetNotFound { .. },
-                ) => {
-                    progress_clone
-                        .lock()
-                        .await
-                        .set_message_and_dec_total(&rust_i18n::t!(
-                            "progress.skipped",
-                            filename = filename
-                        ));
-                }
-                _ => {
-                    progress_clone
-                        .lock()
-                        .await
-                        .set_message_and_inc(&rust_i18n::t!(
-                            "progress.finished",
-                            filename = filename
-                        ));
-                }
+                Ok(_) => display
+                    .set_message_and_inc(&rust_i18n::t!("progress.finished", filename = filename)),
+                Err(error) if is_skipped(error) => display.set_message_and_dec_total(
+                    &rust_i18n::t!("progress.skipped", filename = filename),
+                ),
+                Err(_) => display
+                    .set_message_and_inc(&rust_i18n::t!("progress.error", filename = filename)),
             }
             (filename, result)
         }
@@ -211,102 +206,66 @@ pub async fn process_files_concurrently(
     .await
 }
 
-pub fn display_results(
+/// Return the number of failed assets even when the final report is disabled.
+#[must_use]
+pub fn report_batch(
     results: &[(String, Result<ImageAnalysisResult, ImageAnalysisError>)],
+    show_results: bool,
     use_sorting: bool,
-) {
-    println!("{}", rust_i18n::t!("main.analysis_results"));
-    println!("{}", "-".repeat(31));
+) -> u32 {
     let mut successful = 0_u32;
     let mut failed = 0_u32;
     let mut skipped = 0_u32;
     let mut output_lines = Vec::new();
     for (filename, result) in results {
-        match result {
-            Ok(analysis) => {
+        let status = match result {
+            Ok(_) => {
                 successful = successful.saturating_add(1);
-                output_lines.push(format!(
-                    "{} [{}] {}\n{}",
-                    rust_i18n::t!("status.success"),
-                    filename,
-                    analysis.description,
-                    "-".repeat(80)
-                ));
+                "status.success"
             }
-            Err(err) => {
-                let (count_increment, line) = handle_error_result(filename, err);
-                match count_increment {
-                    "success" => successful = successful.saturating_add(1),
-                    "failed" => failed = failed.saturating_add(1),
-                    "skipped" => skipped = skipped.saturating_add(1),
-                    _ => {}
+            Err(error) if is_skipped(error) => {
+                skipped = skipped.saturating_add(1);
+                "status.skipped"
+            }
+            Err(_) => {
+                failed = failed.saturating_add(1);
+                "status.error"
+            }
+        };
+        if show_results {
+            let message = match result {
+                Ok(analysis) => std::borrow::Cow::Borrowed(analysis.description.as_str()),
+                Err(ImageAnalysisError::InvalidUuid { filename }) => {
+                    rust_i18n::t!("error.invalid_uuid_filename", filename = filename)
                 }
-                output_lines.push(line);
-            }
+                Err(ImageAnalysisError::InvalidImmichStructure { error }) => {
+                    rust_i18n::t!("error.invalid_immich_structure", error = error)
+                }
+                Err(error) => std::borrow::Cow::Owned(error.user_message()),
+            };
+            output_lines.push(format!(
+                "{} [{filename}] {message}\n{}",
+                rust_i18n::t!(status),
+                "-".repeat(80)
+            ));
         }
     }
-    if use_sorting {
-        output_lines.sort();
-    }
-    for line in output_lines {
-        println!("{line}");
-    }
-    print_statistics(successful, failed, skipped);
-}
 
-fn handle_error_result(filename: &str, error: &ImageAnalysisError) -> (&'static str, String) {
-    match error {
-        ImageAnalysisError::AlreadyProcessed { filename } => (
-            "skipped",
-            format!(
-                "{} [{}] {}\n{}",
-                rust_i18n::t!("status.skipped"),
-                filename,
-                rust_i18n::t!("main.file_already_in_database", filename = filename),
-                "-".repeat(80)
-            ),
-        ),
-        ImageAnalysisError::InvalidUuid { filename } => (
-            "skipped",
-            format!(
-                "{} [{}] {}\n{}",
-                rust_i18n::t!("status.skipped"),
-                filename,
-                rust_i18n::t!("error.invalid_uuid_filename", filename = filename),
-                "-".repeat(80)
-            ),
-        ),
-        ImageAnalysisError::AssetNotFound { asset_id } => (
-            "skipped",
-            format!(
-                "{} [{}] {}\n{}",
-                rust_i18n::t!("status.skipped"),
-                filename,
-                rust_i18n::t!("database.asset_not_in_table", asset_id = asset_id),
-                "-".repeat(80)
-            ),
-        ),
-        ImageAnalysisError::InvalidImmichStructure { error } => (
-            "failed",
-            format!(
-                "{} [{}] {}\n{}",
-                rust_i18n::t!("status.error"),
-                filename,
-                rust_i18n::t!("error.invalid_immich_structure", error = error),
-                "-".repeat(80)
-            ),
-        ),
-        _ => (
-            "failed",
-            format!(
-                "{} [{}] {}\n{}",
-                rust_i18n::t!("status.error"),
-                filename,
-                error.user_message(),
-                "-".repeat(80)
-            ),
-        ),
+    if failed == 0 {
+        println!("{}", rust_i18n::t!("progress.processing_complete"));
     }
+    if show_results {
+        println!("{}", rust_i18n::t!("main.analysis_results"));
+        println!("{}", "-".repeat(31));
+        if use_sorting {
+            output_lines.sort();
+        }
+        for line in output_lines {
+            println!("{line}");
+        }
+        print_statistics(successful, failed, skipped);
+    }
+    failed
 }
 
 fn print_statistics(successful: u32, failed: u32, skipped: u32) {
@@ -331,9 +290,10 @@ fn print_statistics(successful: u32, failed: u32, skipped: u32) {
         "{}",
         rust_i18n::t!("main.total_processed", count = total.to_string())
     );
-    println!("{}", rust_i18n::t!("main.database_updates_complete"));
     if failed > 0 {
         print_error_recommendations();
+    } else {
+        println!("{}", rust_i18n::t!("main.database_updates_complete"));
     }
 }
 
@@ -352,4 +312,53 @@ fn print_error_recommendations() {
         rust_i18n::t!("recommendation.check_immich_structure")
     );
     println!("• {}", rust_i18n::t!("recommendation.check_ai_servers"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ImageAnalysisError, ImageAnalysisResult, Uuid, report_batch};
+
+    #[test]
+    fn batch_failures_exclude_skips_and_do_not_depend_on_output() {
+        let mut results = vec![
+            (
+                "processed".to_owned(),
+                Ok(ImageAnalysisResult {
+                    asset_id: Uuid::nil(),
+                    description: "example".to_owned(),
+                }),
+            ),
+            (
+                "existing".to_owned(),
+                Err(ImageAnalysisError::AlreadyProcessed {
+                    filename: "existing".to_owned(),
+                }),
+            ),
+            (
+                "invalid".to_owned(),
+                Err(ImageAnalysisError::InvalidUuid {
+                    filename: "invalid".to_owned(),
+                }),
+            ),
+            (
+                "missing".to_owned(),
+                Err(ImageAnalysisError::AssetNotFound {
+                    asset_id: Uuid::nil(),
+                }),
+            ),
+        ];
+        assert_eq!(report_batch(&results, false, false), 0);
+        results.push((
+            "timeout".to_owned(),
+            Err(ImageAnalysisError::AiRequestTimeout),
+        ));
+        results.push((
+            "empty".to_owned(),
+            Err(ImageAnalysisError::EmptyFile {
+                filename: "empty".to_owned(),
+            }),
+        ));
+        assert_eq!(report_batch(&results, false, false), 2);
+        assert_eq!(report_batch(&results, true, true), 2);
+    }
 }

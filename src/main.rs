@@ -1,7 +1,7 @@
 #![warn(non_ascii_idents)]
 
 use clap::Parser as _;
-use std::{collections::HashSet, path::Path, sync::Arc};
+use std::{collections::HashSet, path::Path, process::ExitCode, sync::Arc};
 use tokio::sync::oneshot;
 use tokio_postgres::NoTls;
 
@@ -36,7 +36,7 @@ use video_analysis::VideoAnalyzer;
 rust_i18n::i18n!("locales", fallback = "en");
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     // Initialize logger to enable debug logging
     env_logger::init();
 
@@ -139,11 +139,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         run_combined_mode(&args, &ctx, &final_locale).await?;
     } else if args.monitor {
         run_monitor_mode(&args, &ctx, &final_locale, None).await?;
-    } else {
-        run_batch_mode(&args, &ctx, &final_locale, None).await?;
+    } else if let Err(error) = run_batch_mode(&args, &ctx, &final_locale, None).await {
+        eprintln!("{}", format_error_chain(error.as_ref()));
+        return Ok(ExitCode::FAILURE);
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn run_combined_mode(
@@ -250,16 +251,18 @@ async fn run_batch_mode(
         OverwritePolicy::None => {}
     }
 
-    let progress = Arc::new(tokio::sync::Mutex::new(SimpleProgress::new(
-        assets.len() as u64,
-        &rust_i18n::t!("progress.processing_complete"),
-    )));
+    let total = assets.len() as u64;
+    let progress = Arc::new(tokio::sync::Mutex::new(SimpleProgress::new(total)));
 
     let results =
         process_files_concurrently(assets, ctx, args.max_concurrent, locale, progress).await;
 
-    if !args.no_final_output {
-        file_processing::display_results(&results, args.max_concurrent > 1);
+    let failed =
+        file_processing::report_batch(&results, !args.no_final_output, args.max_concurrent > 1);
+    if failed > 0 {
+        return Err(rust_i18n::t!("main.failed", count = failed.to_string())
+            .to_string()
+            .into());
     }
     Ok(())
 }
