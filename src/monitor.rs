@@ -4,17 +4,15 @@ use crate::{
     error::ImageAnalysisError,
     file_processing::process_asset,
     health::mark_activity,
-    host_manager::HostManager,
-    immich_api::ImmichApiProvider,
+    immich_api::{AssetRef, ImmichApiProvider},
     utils::{extract_uuid_from_preview_filename, filename_from_path, is_preview_filename},
-    video_analysis::VideoAnalyzer,
 };
+use chrono::{DateTime, Utc};
 use log::error;
 use notify::{
     event::ModifyKind,
     {Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _},
 };
-use reqwest::Client;
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -26,14 +24,14 @@ use std::{
 };
 use tokio::{
     signal::unix::{SignalKind, signal},
-    sync::mpsc as tokio_mpsc,
+    sync::{mpsc as tokio_mpsc, oneshot},
     time::MissedTickBehavior,
 };
 use uuid::Uuid;
 
 /// Process new file with stability checking using `data_access` abstraction.
 pub async fn process_new_file(
-    ctx: &ProcessingContext<'_>,
+    ctx: &ProcessingContext,
     preview_path: &Path,
     file_write_timeout: u64,
     file_check_interval: u64,
@@ -107,16 +105,11 @@ pub async fn process_new_file(
 /// # `ImmichApi` mode
 /// Uses polling via `get_assets_to_process()` to detect new assets.
 pub async fn monitor_folder(
-    model_name: &str,
-    data_access: DataAccess,
-    prompt: &str,
+    ctx: &Arc<ProcessingContext>,
     config: &MonitorConfig,
-    video_analyzer: Option<Arc<VideoAnalyzer>>,
+    initial_batch: Option<oneshot::Sender<Vec<AssetRef>>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     rust_i18n::set_locale(&config.lang);
-    let http_client = Client::builder()
-        .timeout(Duration::from_secs(config.timeout))
-        .build()?;
 
     let (stop_tx, mut stop_rx) = tokio_mpsc::channel(1);
     // Handle CTRL-C signal
@@ -140,27 +133,7 @@ pub async fn monitor_folder(
         }
     });
 
-    let unavailable_duration = Duration::from_secs(config.unavailable_duration);
-    let host_manager = Arc::new(HostManager::new(
-        config.hosts.clone(),
-        config.interface,
-        http_client.clone(),
-        model_name.to_owned(),
-        config.timeout,
-        config.max_retries,
-        Duration::from_secs(config.retry_delay_seconds),
-        unavailable_duration,
-        config.api_key.clone(),
-    ));
-
-    let bg_ctx = BackgroundCtx {
-        data_access: data_access.clone(),
-        prompt: prompt.to_owned(),
-        host_manager,
-        video_analyzer,
-    };
-
-    match &data_access {
+    match &ctx.data_access {
         // ========== DATABASE MODE: filesystem monitoring ==========
         DataAccess::Database { immich_root, .. } => {
             let thumbs_dir = immich_root.join("thumbs");
@@ -210,7 +183,7 @@ pub async fn monitor_folder(
                             &mut last_events,
                             &processing_files,
                             config,
-                            &bg_ctx,
+                            ctx,
                         );
                     }
                 }
@@ -222,14 +195,13 @@ pub async fn monitor_folder(
             println!("{}", rust_i18n::t!("monitor.api_monitoring_started"));
             println!("{}", rust_i18n::t!("monitor.stop_instructions"));
 
-            let processing_assets = Arc::new(Mutex::new(HashSet::<Uuid>::new()));
-            let mut known_assets: HashSet<Uuid> = HashSet::with_capacity(1 << 16);
+            let mut state = ApiPollState {
+                initial_batch,
+                ..ApiPollState::default()
+            };
             let mut poll_interval =
                 tokio::time::interval(Duration::from_secs(u64::from(config.api_poll_interval)));
             poll_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
-            let mut is_first_poll = true;
-            let mut last_poll_time: Option<chrono::DateTime<chrono::Utc>> = None;
 
             loop {
                 tokio::select! {
@@ -239,16 +211,7 @@ pub async fn monitor_folder(
                     }
                     _ = poll_interval.tick() => {
                         mark_activity();
-                        handle_api_poll(
-                            provider,
-                            &mut known_assets,
-                            &processing_assets,
-                            &mut is_first_poll,
-                            &mut last_poll_time,
-                            config,
-                            &bg_ctx,
-                        )
-                        .await;
+                        handle_api_poll(provider, &mut state, config, ctx).await;
                     }
                 }
             }
@@ -256,20 +219,12 @@ pub async fn monitor_folder(
     }
 }
 
-#[derive(Clone)]
-struct BackgroundCtx {
-    data_access: DataAccess,
-    prompt: String,
-    host_manager: Arc<HostManager>,
-    video_analyzer: Option<Arc<VideoAnalyzer>>,
-}
-
 fn handle_fs_events(
     event_rx: &Receiver<notify::Result<notify::Event>>,
     last_events: &mut HashMap<String, Instant>,
     processing_files: &Arc<Mutex<HashSet<String>>>,
     config: &MonitorConfig,
-    bg_ctx: &BackgroundCtx,
+    ctx: &Arc<ProcessingContext>,
 ) {
     while let Ok(event) = event_rx.try_recv() {
         match event {
@@ -331,26 +286,15 @@ fn handle_fs_events(
                             files.insert(filename.clone());
                         }
 
-                        let bg_ctx_clone = bg_ctx.clone();
+                        let worker = Arc::clone(ctx);
                         let path_clone = path.to_path_buf();
-                        let filename_clone = filename.clone();
                         let processing_files_clone = Arc::clone(processing_files);
                         let config_clone = config.clone();
 
                         tokio::spawn(async move {
                             rust_i18n::set_locale(&config_clone.lang);
-                            let ctx = ProcessingContext::new(
-                                &bg_ctx_clone.data_access,
-                                &bg_ctx_clone.prompt,
-                                &bg_ctx_clone.host_manager,
-                                config_clone.overwrite_policy,
-                                config_clone.enrich_prompt,
-                                config_clone.preserve_human,
-                                config_clone.disable_ai_wrapper,
-                                bg_ctx_clone.video_analyzer.as_deref(),
-                            );
                             let result = process_new_file(
-                                &ctx,
+                                &worker,
                                 &path_clone,
                                 config_clone.file_write_timeout,
                                 config_clone.file_check_interval,
@@ -360,14 +304,14 @@ fn handle_fs_events(
                                 let mut files = processing_files_clone
                                     .lock()
                                     .expect("Failed to lock processing files");
-                                files.remove(&filename_clone);
+                                files.remove(&filename);
                             }
                             if let Err(err) = result {
                                 match err {
                                     ImageAnalysisError::AlreadyProcessed { .. }
                                     | ImageAnalysisError::AssetNotFound { .. } => {}
                                     err => error!(
-                                        "Background processing error for: {filename_clone}: {}",
+                                        "Background processing error for: {filename}: {}",
                                         err.user_message()
                                     ),
                                 }
@@ -383,112 +327,119 @@ fn handle_fs_events(
     }
 }
 
+#[derive(Default)]
+struct ApiPollState {
+    known: HashSet<Uuid>,
+    last_start: Option<DateTime<Utc>>,
+    initial_batch: Option<oneshot::Sender<Vec<AssetRef>>>,
+}
+
+impl ApiPollState {
+    fn since(&self, interval: u32) -> Option<String> {
+        let overlap = chrono::Duration::seconds(i64::from(interval).saturating_mul(2));
+        let since = self.last_start?.checked_sub_signed(overlap)?;
+        Some(since.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+    }
+
+    fn accept(&mut self, started: DateTime<Utc>, mut assets: Vec<AssetRef>) -> Vec<AssetRef> {
+        // Overlapping polling windows and multiple API keys can return the same
+        // asset. Reserve each ID once, before handing it to either queue.
+        assets.retain(|asset| self.known.insert(asset.id));
+        if self.last_start.replace(started).is_some() {
+            return assets;
+        }
+        log::info!("Initial sync complete: {} assets indexed", assets.len());
+        if let Some(batch) = self.initial_batch.take() {
+            let _: Result<(), Vec<AssetRef>> = batch.send(assets);
+        }
+        Vec::new()
+    }
+}
+
 async fn handle_api_poll(
     provider: &ImmichApiProvider,
-    known_assets: &mut HashSet<Uuid>,
-    processing_assets: &Arc<Mutex<HashSet<Uuid>>>,
-    is_first_poll: &mut bool,
-    last_poll_time: &mut Option<chrono::DateTime<chrono::Utc>>,
+    state: &mut ApiPollState,
     config: &MonitorConfig,
-    bg_ctx: &BackgroundCtx,
+    ctx: &Arc<ProcessingContext>,
 ) {
-    let assets_result = if *is_first_poll {
-        provider.get_assets().await
-    } else {
-        #[expect(clippy::arithmetic_side_effects)]
-        let buffer_secs = i64::from(config.api_poll_interval) * 2;
-        let since_time = last_poll_time
-            .unwrap_or_else(chrono::Utc::now)
-            .checked_sub_signed(chrono::Duration::seconds(buffer_secs))
-            .unwrap_or_else(chrono::Utc::now);
-        let since_iso = since_time.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-        provider.get_assets_since_timestamp(&since_iso).await
+    // The scan can span several pages or users. Anchor the next window at
+    // its start so uploads during a long scan remain visible on the next poll.
+    let started = Utc::now();
+    let result = match state.since(config.api_poll_interval) {
+        Some(since) => provider.get_assets_since_timestamp(since).await,
+        None => provider.get_assets().await,
     };
-
-    match assets_result {
-        Ok(assets) => {
-            if *is_first_poll {
-                for asset in &assets {
-                    known_assets.insert(asset.id);
-                }
-                *is_first_poll = false;
-                *last_poll_time = Some(chrono::Utc::now());
-                log::info!(
-                    "Initial sync complete: {} assets indexed, none processed",
-                    assets.len()
-                );
-            } else {
-                for asset in assets {
-                    if known_assets.contains(&asset.id) {
-                        continue;
-                    }
-                    {
-                        let processing = processing_assets
-                            .lock()
-                            .expect("Failed to lock processing assets");
-                        if processing.contains(&asset.id) {
-                            continue;
-                        }
-                    }
-
-                    known_assets.insert(asset.id);
-                    {
-                        let mut processing = processing_assets
-                            .lock()
-                            .expect("Failed to lock processing assets");
-                        processing.insert(asset.id);
-                    }
-
-                    println!(
-                        "{}",
-                        rust_i18n::t!("monitor.api_asset_queued", asset_id = asset.id.to_string())
-                    );
-
-                    let bg_ctx_clone = bg_ctx.clone();
-                    let asset_id = asset.id;
-                    let processing_assets_clone = Arc::clone(processing_assets);
-                    let config_clone = config.clone();
-
-                    tokio::spawn(async move {
-                        rust_i18n::set_locale(&config_clone.lang);
-
-                        let ctx = ProcessingContext::new(
-                            &bg_ctx_clone.data_access,
-                            &bg_ctx_clone.prompt,
-                            &bg_ctx_clone.host_manager,
-                            config_clone.overwrite_policy,
-                            config_clone.enrich_prompt,
-                            config_clone.preserve_human,
-                            config_clone.disable_ai_wrapper,
-                            bg_ctx_clone.video_analyzer.as_deref(),
-                        );
-
-                        let result = process_asset(&ctx, asset_id).await;
-
-                        {
-                            let mut processing = processing_assets_clone
-                                .lock()
-                                .expect("Failed to lock processing assets");
-                            processing.remove(&asset_id);
-                        }
-
-                        if let Err(err) = result {
-                            match err {
-                                ImageAnalysisError::AlreadyProcessed { .. }
-                                | ImageAnalysisError::AssetNotFound { .. } => {}
-                                err => error!(
-                                    "Background processing error for: {asset_id}: {}",
-                                    err.user_message()
-                                ),
-                            }
-                        }
-                    });
-                }
-                *last_poll_time = Some(chrono::Utc::now());
-            }
-        }
+    let assets = match result {
+        Ok(assets) => state.accept(started, assets),
         Err(err) => {
             error!("API polling failed: {err}");
+            return;
         }
+    };
+
+    for asset in assets {
+        let asset_id = asset.id;
+        println!(
+            "{}",
+            rust_i18n::t!("monitor.api_asset_queued", asset_id = asset_id.to_string())
+        );
+        let worker = Arc::clone(ctx);
+        let lang = config.lang.clone();
+        tokio::spawn(async move {
+            rust_i18n::set_locale(&lang);
+            match process_asset(&worker, asset_id).await {
+                Ok(_)
+                | Err(
+                    ImageAnalysisError::AlreadyProcessed { .. }
+                    | ImageAnalysisError::AssetNotFound { .. },
+                ) => {}
+                Err(err) => error!(
+                    "Background processing error for: {asset_id}: {}",
+                    err.user_message()
+                ),
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ApiPollState, AssetRef, DateTime, Utc, Uuid, oneshot};
+
+    fn asset(value: u128) -> AssetRef {
+        AssetRef {
+            id: Uuid::from_u128(value),
+        }
+    }
+
+    #[test]
+    fn combined_scan_owns_the_initial_batch_and_deduplicates_later_pages() {
+        let (sender, mut receiver) = oneshot::channel();
+        let mut state = ApiPollState {
+            initial_batch: Some(sender),
+            ..ApiPollState::default()
+        };
+        let first = DateTime::<Utc>::from_timestamp(60, 0).expect("start");
+        assert!(state.accept(first, vec![asset(1), asset(1)]).is_empty());
+        let batch = receiver.try_recv().expect("initial batch");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch.first().expect("batch asset").id, asset(1).id);
+        assert_eq!(state.since(5).as_deref(), Some("1970-01-01T00:00:50.000Z"));
+
+        let next = DateTime::<Utc>::from_timestamp(120, 0).expect("start");
+        let new = state.accept(next, vec![asset(1), asset(2), asset(2)]);
+        assert_eq!(new.len(), 1);
+        assert_eq!(new.first().expect("new asset").id, asset(2).id);
+        assert_eq!(state.since(5).as_deref(), Some("1970-01-01T00:01:50.000Z"));
+        assert!(state.accept(next, vec![asset(2)]).is_empty());
+    }
+
+    #[test]
+    fn an_empty_initial_scan_does_not_swallow_the_first_upload() {
+        let mut state = ApiPollState::default();
+        let start = DateTime::<Utc>::UNIX_EPOCH;
+        assert!(state.accept(start, Vec::new()).is_empty());
+        assert_eq!(state.accept(start, vec![asset(1)]).len(), 1);
+        assert!(state.accept(start, vec![asset(1)]).is_empty());
     }
 }

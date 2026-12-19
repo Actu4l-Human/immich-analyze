@@ -1,10 +1,8 @@
 use crate::{
     config::ProcessingContext,
-    data_access::DataAccess,
     database::ImageAnalysisResult,
     error::ImageAnalysisError,
     health::mark_activity,
-    host_manager::HostManager,
     immich_api::AssetRef,
     progress::SimpleProgress,
     prompt_enricher::{enrich_prompt, enrich_prompt_if_needed},
@@ -15,12 +13,9 @@ use crate::{
 };
 use futures::stream::{self, StreamExt as _};
 use log::{error, warn};
-use reqwest::Client;
 use std::{
-    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -75,11 +70,34 @@ pub async fn get_immich_preview_files(
     Ok(preview_files)
 }
 
+async fn load_preview(
+    ctx: &ProcessingContext,
+    asset_id: Uuid,
+) -> Result<String, ImageAnalysisError> {
+    // Retry the read, not the entire pipeline: a write failure must never
+    // cause a second model request or replay an ambiguous description update.
+    let mut attempt = 1_u32;
+    loop {
+        match ctx.data_access.preview_base64(&asset_id).await {
+            Err(err)
+                if err.is_retryable()
+                    && ctx.max_retries.is_none_or(|limit| attempt < limit.get()) =>
+            {
+                warn!("Retrying preview download for {asset_id} after attempt {attempt}");
+                tokio::time::sleep(ctx.retry_delay).await;
+                attempt = attempt.saturating_add(1);
+            }
+            result => return result,
+        }
+    }
+}
+
 pub async fn process_asset(
-    ctx: &ProcessingContext<'_>,
+    ctx: &ProcessingContext,
     asset_id: Uuid,
 ) -> Result<ImageAnalysisResult, ImageAnalysisError> {
-    let data_access = ctx.data_access;
+    let _slot = ctx.slots.acquire().await.expect("worker pool stays open");
+    let data_access = &ctx.data_access;
     let existing_description =
         match check_overwrite_policy(data_access, &asset_id, ctx.overwrite_policy).await? {
             OverwriteDecision::Skip => {
@@ -90,7 +108,7 @@ pub async fn process_asset(
             OverwriteDecision::AnalyzeFresh => None,
             OverwriteDecision::PreserveExisting(description) => Some(description),
         };
-    let (video_analyzer, asset_metadata) = if let Some(analyzer) = ctx.video_analyzer {
+    let (video_analyzer, asset_metadata) = if let Some(analyzer) = &ctx.video_analyzer {
         let metadata = data_access.get_asset_metadata(&asset_id).await?;
         let selected = match metadata.r#type.as_deref() {
             Some("VIDEO") => Some(analyzer),
@@ -106,7 +124,7 @@ pub async fn process_asset(
     } else {
         (None, None)
     };
-    let base_prompt = video_analyzer.map_or(ctx.prompt, VideoAnalyzer::prompt);
+    let base_prompt = video_analyzer.map_or(ctx.prompt.as_str(), VideoAnalyzer::prompt);
     let final_prompt = if ctx.enrich_prompt {
         match asset_metadata {
             Some(metadata) => enrich_prompt(base_prompt, metadata),
@@ -122,15 +140,10 @@ pub async fn process_asset(
             .analyze(data_access, asset_id, &final_prompt)
             .await?
     } else {
-        let preview = data_access.get_preview_path(&asset_id).await?;
-        let result = ctx
-            .host_manager
-            .analyze_image(asset_id, &preview, &final_prompt)
-            .await;
-        if let Err(err) = data_access.cleanup_preview(&preview).await {
-            warn!("Failed to cleanup preview: {err}");
-        }
-        result?
+        let preview = load_preview(ctx, asset_id).await?;
+        ctx.host_manager
+            .analyze_image(asset_id, preview, &final_prompt)
+            .await?
     };
     let final_description = build_final_description(
         &analysis,
@@ -148,38 +161,16 @@ pub async fn process_asset(
 
 pub async fn process_files_concurrently(
     assets: Vec<AssetRef>,
-    http_client: &Client,
-    data_access: &DataAccess,
-    args: &crate::args::Args,
+    ctx: &ProcessingContext,
+    max_concurrent: usize,
     locale: &str,
     progress: Arc<Mutex<SimpleProgress>>,
-    video_analyzer: Option<&VideoAnalyzer>,
 ) -> Vec<(String, Result<ImageAnalysisResult, ImageAnalysisError>)> {
-    // Create host manager once for all files to preserve unavailable host state
-    let unavailable_duration = Duration::from_secs(args.unavailable_duration);
-
-    let host_manager = Arc::new(HostManager::new(
-        args.hosts.clone(),
-        args.interface,
-        http_client.clone(),
-        args.model_name.clone(),
-        args.timeout,
-        NonZeroU32::new(args.max_retries),
-        Duration::from_secs(args.retry_delay_seconds),
-        unavailable_duration,
-        args.api_key.clone(),
-    ));
-
     stream::iter(assets.into_iter().map(|asset| {
-        let prompt = args.prompt.clone();
         let progress_clone = Arc::clone(&progress);
-        let lang = locale.to_owned();
-        let overwrite_policy = args.effective_overwrite_policy();
         let asset_id = asset.id;
-        let host_manager_clone = Arc::clone(&host_manager);
-
         async move {
-            rust_i18n::set_locale(&lang);
+            rust_i18n::set_locale(locale);
             mark_activity();
             let filename = asset_id.to_string();
             progress_clone
@@ -187,18 +178,7 @@ pub async fn process_files_concurrently(
                 .await
                 .set_message(&rust_i18n::t!("progress.processing", filename = filename));
 
-            let ctx = ProcessingContext::new(
-                data_access,
-                &prompt,
-                &host_manager_clone,
-                overwrite_policy,
-                args.enrich_prompt,
-                args.preserve_human,
-                args.disable_ai_wrapper,
-                video_analyzer,
-            );
-
-            let result = process_asset(&ctx, asset_id).await;
+            let result = process_asset(ctx, asset_id).await;
             match &result {
                 Err(
                     ImageAnalysisError::AlreadyProcessed { .. }
@@ -226,7 +206,7 @@ pub async fn process_files_concurrently(
             (filename, result)
         }
     }))
-    .buffer_unordered(args.max_concurrent)
+    .buffer_unordered(max_concurrent)
     .collect::<Vec<_>>()
     .await
 }

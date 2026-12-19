@@ -92,28 +92,14 @@ impl DataAccess {
         }
     }
 
-    /// Gets the filesystem path to the preview image for an asset.
-    ///
-    /// # Database mode
-    /// Scans the `thumbs/` directory tree under `immich_root` to locate
-    /// the preview file matching the asset UUID, then returns its path.
-    ///
-    /// # API mode
-    /// Downloads from Immich API `/api/assets/{id}/thumbnail?size=preview` endpoint
-    /// to a temporary file and returns the temp file path.
-    /// Caller is responsible for cleaning up the temporary file.
-    ///
-    /// # Arguments
-    /// * `asset_id` - UUID of the target asset
-    ///
-    /// # Returns
-    /// `PathBuf` to the preview image file suitable for AI analysis.
-    pub async fn get_preview_path(&self, asset_id: &Uuid) -> Result<PathBuf, ImageAnalysisError> {
+    /// Read a library preview or fetch it from the API, ready for the image request.
+    pub async fn preview_base64(&self, asset_id: &Uuid) -> Result<String, ImageAnalysisError> {
         match self {
             Self::Database { immich_root, .. } => {
-                Self::find_preview_file_in_thumbs(immich_root, asset_id).await
+                let path = Self::find_preview_file_in_thumbs(immich_root, asset_id).await?;
+                crate::utils::read_image_as_base64(&path, &asset_id.to_string()).await
             }
-            Self::ImmichApi { provider } => provider.get_preview_path(asset_id).await,
+            Self::ImmichApi { provider } => provider.preview_base64(asset_id).await,
         }
     }
 
@@ -367,21 +353,6 @@ impl DataAccess {
                 crate::database::asset_has_description(client, *asset_id).await
             }
             Self::ImmichApi { provider } => provider.has_description(asset_id).await,
-        }
-    }
-
-    pub async fn cleanup_preview(&self, path: &PathBuf) -> Result<(), ImageAnalysisError> {
-        if matches!(self, Self::ImmichApi { .. }) {
-            match tokio::fs::remove_file(path).await {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(err) => Err(ImageAnalysisError::IoError {
-                    path: path.display().to_string(),
-                    error: format_error_chain(&err),
-                }),
-            }
-        } else {
-            Ok(())
         }
     }
 }

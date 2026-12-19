@@ -44,7 +44,7 @@ impl SimpleProgress {
             .current
             .saturating_mul(100)
             .checked_div(self.total)
-            .unwrap_or(0)
+            .unwrap_or(100)
             .min(100)
             .try_into()
             .unwrap_or(100);

@@ -285,9 +285,12 @@ pub fn validate_args(args: &crate::args::Args) -> Result<(), Box<dyn Error>> {
             println!("{}", rust_i18n::t!("warning.disable_ai_wrapper_missing_ai"));
         }
 
-        if args.max_concurrent == 0 {
+        if args.max_concurrent == 0 || args.max_concurrent > tokio::sync::Semaphore::MAX_PERMITS {
             return Err(ImageAnalysisError::InvalidConfig {
-                error: "Max concurrent must be greater than zero".to_owned(),
+                error: format!(
+                    "Max concurrent must be between 1 and {}",
+                    tokio::sync::Semaphore::MAX_PERMITS
+                ),
             }
             .into());
         }
@@ -414,6 +417,13 @@ mod tests {
         let batch = Args::try_parse_from(["immich-analyze", "--max-concurrent", "0"])
             .expect("numeric arguments");
         assert!(validate_args(&batch).is_err());
+        let excessive = Args::try_parse_from([
+            "immich-analyze",
+            "--max-concurrent",
+            &usize::MAX.to_string(),
+        ])
+        .expect("numeric arguments");
+        assert!(validate_args(&excessive).is_err());
 
         let monitor = Args::try_parse_from([
             "immich-analyze",
