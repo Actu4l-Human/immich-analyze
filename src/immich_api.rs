@@ -1,4 +1,5 @@
 use crate::{error::ImageAnalysisError, utils::format_error_chain};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use log::{info, warn};
 use reqwest::{
     Client,
@@ -6,7 +7,7 @@ use reqwest::{
 };
 use serde::Deserialize;
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant},
 };
 use tokio::io::AsyncWriteExt as _;
@@ -535,18 +536,9 @@ impl ImmichApiProvider {
         }))
     }
 
-    /// Gets the filesystem path to the preview image for an asset.
-    ///
-    /// For API mode, this downloads the preview to a temporary file and returns its path.
-    /// The caller is responsible for cleaning up the temporary file after use.
-    /// Tries all API keys until one succeeds.
-    ///
-    /// # Arguments
-    /// * `asset_id` - UUID of the asset
-    ///
-    /// # Returns
-    /// `PathBuf` to the preview image file (either existing file or downloaded temp file)
-    pub async fn get_preview_path(&self, asset_id: &Uuid) -> Result<PathBuf, ImageAnalysisError> {
+    /// Encode the preview directly from the response. There is no shared
+    /// temporary file to collide with or leave behind on cancellation.
+    pub async fn preview_base64(&self, asset_id: &Uuid) -> Result<String, ImageAnalysisError> {
         let url = self
             .base_url
             .join(&format!("/api/assets/{asset_id}/thumbnail?size=preview"))
@@ -558,7 +550,7 @@ impl ImmichApiProvider {
         for client in &self.clients {
             let response = client.get(url.clone()).send().await;
 
-            match response {
+            let failure = match response {
                 Ok(resp) if resp.status().is_success() => {
                     let bytes =
                         resp.bytes()
@@ -569,36 +561,37 @@ impl ImmichApiProvider {
                                 response: format_error_chain(&err),
                             })?;
 
-                    let temp_path = std::env::temp_dir().join(format!("{asset_id}_preview.tmp"));
-                    tokio::fs::write(&temp_path, &bytes).await.map_err(|err| {
-                        ImageAnalysisError::ProcessingError {
+                    if bytes.is_empty() {
+                        return Err(ImageAnalysisError::EmptyFile {
                             filename: asset_id.to_string(),
-                            error: format_error_chain(&err),
+                        });
+                    }
+                    return Ok(STANDARD.encode(bytes));
+                }
+                Ok(resp) => ImageAnalysisError::HttpError {
+                    status: resp.status().as_u16(),
+                    filename: asset_id.to_string(),
+                    response: match resp.text().await {
+                        Ok(text) => text,
+                        Err(err) => {
+                            warn!("Failed to read response body: {err}");
+                            String::new()
                         }
-                    })?;
-
-                    return Ok(temp_path);
-                }
-                Ok(resp) => {
-                    last_error = Some(ImageAnalysisError::HttpError {
-                        status: resp.status().as_u16(),
-                        filename: asset_id.to_string(),
-                        response: match resp.text().await {
-                            Ok(text) => text,
-                            Err(err) => {
-                                warn!("Failed to read response body: {err}");
-                                String::new()
-                            }
-                        },
-                    });
-                }
-                Err(err) => {
-                    last_error = Some(ImageAnalysisError::HttpError {
-                        status: 0,
-                        filename: asset_id.to_string(),
-                        response: format_error_chain(&err),
-                    });
-                }
+                    },
+                },
+                Err(err) => ImageAnalysisError::HttpError {
+                    status: 0,
+                    filename: asset_id.to_string(),
+                    response: format_error_chain(&err),
+                },
+            };
+            // A later user's not-found response must not hide a temporary
+            // failure from the library that owns the asset.
+            if !last_error
+                .as_ref()
+                .is_some_and(ImageAnalysisError::is_retryable)
+            {
+                last_error = Some(failure);
             }
         }
 
@@ -744,8 +737,8 @@ impl ImmichApiProvider {
     /// * `asset_id` - UUID of the asset
     ///
     /// # Returns
-    /// `true` if the asset exists (200 response), `false` if not found (400/404 with "Not found" message).
-    /// Defaults to `true` if all keys fail (conservative: let the write fail instead of skipping a valid asset).
+    /// `false` only if every configured library reports the asset missing.
+    /// On an inconclusive lookup let the normal read surface the error.
     pub async fn asset_exists(&self, asset_id: &Uuid) -> Result<bool, ImageAnalysisError> {
         let url = self
             .base_url
@@ -754,29 +747,30 @@ impl ImmichApiProvider {
                 error: format_error_chain(&err),
             })?;
 
+        let mut inconclusive = false;
         for client in &self.clients {
-            let response = client.get(url.clone()).send().await;
-
-            match response {
-                Ok(resp) if resp.status().is_success() => return Ok(true),
-                Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    if status == 404 {
-                        return Ok(false);
-                    }
-                    if status == 400
-                        && let Ok(body) = resp.text().await
-                        && body.contains("Not found")
-                    {
-                        return Ok(false);
-                    }
+            if let Ok(response) = client.get(url.clone()).send().await {
+                let status = response.status();
+                if status.is_success() {
+                    return Ok(true);
                 }
-                Err(_) => {}
+                if status.as_u16() == 404
+                    || (status.as_u16() == 400
+                        && response
+                            .text()
+                            .await
+                            .is_ok_and(|body| body.contains("Not found")))
+                {
+                    continue;
+                }
             }
+            inconclusive = true;
         }
 
-        warn!("All API clients failed to check asset {asset_id}, assuming it exists");
-        Ok(true)
+        if inconclusive {
+            warn!("Could not confirm whether asset {asset_id} exists; continuing with the read");
+        }
+        Ok(inconclusive)
     }
 
     /// Gets full metadata for an asset including EXIF information.
@@ -892,6 +886,120 @@ mod tests {
             stream.shutdown().await.expect("shutdown");
         });
         (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn preview_bytes_are_encoded_exactly_and_empty_previews_are_rejected() {
+        for (response, expected) in [
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n\x00\xffA".as_slice(),
+                Some("AP9B"),
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".as_slice(),
+                None,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let (addr, server) = accept_once(listener, response);
+            let provider = ImmichApiProvider::new(&format!("http://{addr}"), &["test".to_owned()])
+                .expect("provider");
+            let result = provider.preview_base64(&Uuid::nil()).await;
+            match expected {
+                Some(value) => assert_eq!(result.expect("valid preview"), value),
+                None => assert!(matches!(result, Err(ImageAnalysisError::EmptyFile { .. }))),
+            }
+            server.await.expect("server task");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_asset_for_one_user_can_belong_to_another() {
+        for (second_status, expected) in [("200 OK", true), ("404 Not Found", false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("listener address");
+            let server = tokio::spawn(async move {
+                for status in ["404 Not Found", second_status] {
+                    let (mut stream, _) = listener.accept().await.expect("accept");
+                    let request = read_http_request(&mut stream).await;
+                    assert!(request.contains("GET /api/assets/"));
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(response.as_bytes()).await.expect("reply");
+                }
+            });
+            let provider = ImmichApiProvider::new(
+                &format!("http://{addr}"),
+                &["first".to_owned(), "second".to_owned()],
+            )
+            .expect("provider");
+            assert_eq!(
+                provider.asset_exists(&Uuid::nil()).await.expect("lookup"),
+                expected
+            );
+            server.await.expect("server task");
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_retries_stop_at_the_configured_attempt_limit() {
+        use crate::{
+            args::Args, config::ProcessingContext, data_access::DataAccess,
+            file_processing::process_asset,
+        };
+        use clap::Parser as _;
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            for (status, body) in [
+                ("200 OK", "{}"),
+                ("503 Busy", ""),
+                ("404 Not Found", ""),
+                ("502 Unavailable", ""),
+                ("404 Not Found", ""),
+            ] {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let request = read_http_request(&mut stream).await;
+                assert_eq!(request.contains("/thumbnail?size=preview"), body.is_empty());
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.expect("reply");
+            }
+        });
+        let mut args = Args::try_parse_from([
+            "immich-analyze",
+            "--overwrite-existing",
+            "--max-retries",
+            "2",
+            "--retry-delay-seconds",
+            "0",
+        ])
+        .expect("valid arguments");
+        args.skip_processed = false;
+        let provider = ImmichApiProvider::new(
+            &format!("http://{addr}"),
+            &["owner".to_owned(), "other".to_owned()],
+        )
+        .expect("provider");
+        let ctx = ProcessingContext::new(
+            &args,
+            DataAccess::new_api(Arc::new(provider)),
+            reqwest::Client::new(),
+            None,
+        );
+        let result = tokio::time::timeout(Duration::from_secs(3), process_asset(&ctx, Uuid::nil()))
+            .await
+            .expect("preview request should finish");
+        assert!(matches!(
+            result,
+            Err(ImageAnalysisError::HttpError { status: 502, .. })
+        ));
+        server.await.expect("server task");
     }
 
     #[tokio::test]

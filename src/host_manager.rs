@@ -1,8 +1,4 @@
-use crate::{
-    args::Interface,
-    error::ImageAnalysisError,
-    utils::{format_error_chain, read_image_as_base64},
-};
+use crate::{args::Interface, error::ImageAnalysisError, utils::format_error_chain};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use log::{debug, error, info, warn};
 use reqwest::Client;
@@ -195,7 +191,7 @@ impl HostManager {
     pub async fn analyze_image(
         &self,
         asset_id: uuid::Uuid,
-        image_path: &Path,
+        base64_image: String,
         prompt: &str,
     ) -> Result<crate::database::ImageAnalysisResult, ImageAnalysisError> {
         let filename = asset_id.to_string();
@@ -206,10 +202,10 @@ impl HostManager {
         );
         debug!("Model: {}, Timeout: {}s", self.model_name, self.timeout);
 
-        let base64_image = read_image_as_base64(image_path, &filename).await?;
         let request_body =
             self.interface
                 .build_request_body(&self.model_name, prompt, &base64_image);
+        drop(base64_image);
 
         self.execute_request(asset_id, &filename, &request_body, false)
             .await
@@ -597,9 +593,8 @@ mod tests {
             video,
             Err(ImageAnalysisError::ProcessingError { .. })
         ));
-        let image = manager
-            .analyze_image(asset_id, media.path(), "Describe")
-            .await?;
+        let preview = crate::utils::read_image_as_base64(media.path(), "fixture").await?;
+        let image = manager.analyze_image(asset_id, preview, "Describe").await?;
         assert_eq!(image.asset_id, asset_id);
         assert_eq!(image.description, "partial model output");
         tokio::time::timeout(Duration::from_secs(5), server).await???;

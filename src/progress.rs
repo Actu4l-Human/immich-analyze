@@ -6,17 +6,15 @@ pub struct SimpleProgress {
     pub current: u64,
     pub start_time: Instant,
     pub current_message: String,
-    pub finish_message: String,
 }
 
 impl SimpleProgress {
-    pub fn new(total: u64, finish_message: &str) -> Self {
+    pub fn new(total: u64) -> Self {
         Self {
             total,
             current: 0,
             start_time: Instant::now(),
             current_message: String::new(),
-            finish_message: finish_message.to_owned(),
         }
     }
     pub fn set_message(&mut self, message: &str) {
@@ -44,7 +42,7 @@ impl SimpleProgress {
             .current
             .saturating_mul(100)
             .checked_div(self.total)
-            .unwrap_or(0)
+            .unwrap_or(100)
             .min(100)
             .try_into()
             .unwrap_or(100);
@@ -58,17 +56,13 @@ impl SimpleProgress {
                 "[{:3}%] {}/{} ({}s)",
                 progress, self.total, self.total, elapsed
             );
-            println!("   {}", self.finish_message);
-        } else if self.current_message.is_empty() {
-            println!(
-                "[{:3}%] {}/{} ({}s, ETA: {}s)",
-                progress, self.current, self.total, elapsed, eta
-            );
         } else {
             println!(
                 "[{:3}%] {}/{} ({}s, ETA: {}s)",
                 progress, self.current, self.total, elapsed, eta
             );
+        }
+        if !self.current_message.is_empty() {
             println!("   {}", self.current_message);
         }
     }

@@ -296,7 +296,7 @@ Without video hosts, existing preview-only behavior remains available. Standalon
 | `IMMICH_ANALYZE_SKIP_PROCESSED` | If true, skip any asset with a nonempty saved description before overwrite policy is applied; cleared descriptions remain eligible. Overrides every overwrite setting | `false` |
 | `IMMICH_ANALYZE_PRESERVE_HUMAN` | If true, preserve human text outside `[AI]...[/AI]` blocks by only replacing the AI block. Incompatible with `--disable-ai-wrapper` | `false` |
 | `IMMICH_ANALYZE_LANG` | Interface language for the application (en, ru) | `en` |
-| `IMMICH_ANALYZE_MAX_CONCURRENT` | Max concurrent AI requests | `4` |
+| `IMMICH_ANALYZE_MAX_CONCURRENT` | Max concurrent asset workers, shared by batch and monitoring | `4` |
 | `IMMICH_ANALYZE_UNAVAILABLE_DURATION` | Host availability check interval in seconds | `60` |
 | `IMMICH_ANALYZE_TIMEOUT` | AI request timeout in seconds | `300` |
 | `IMMICH_ANALYZE_DISABLE_AI_WRAPPER` | If true, disable `[AI]...[/AI]` wrapper, storing description as plain text. Incompatible with `--preserve-human`. When combined with `missing-ai` overwrite policy, every asset will be re-analyzed (no `[AI]` tag to detect) | `false` |
@@ -550,6 +550,11 @@ immich-analyze \
   --retry-delay-seconds 15
 ```
 
+A batch finishes the remaining assets after an individual failure, then exits
+with status 1 if any asset failed. Skips are not failures. `--no-final-output`
+hides the detailed report, not the exit status. In combined mode, the initial
+batch reports failures and monitoring continues.
+
 **Batch Processing Without Final Results Output**
 ```bash
 immich-analyze \
@@ -601,6 +606,8 @@ The application integrates with your Immich instance by analyzing preview images
 - Uses Immich REST API for all data operations
 - No direct database or filesystem access required
 - Polls Immich API for new assets at configurable interval (`--api-poll-interval`)
+- Combined mode uses the initial scan for both the batch and the monitoring baseline.
+- Temporary preview download errors follow `--max-retries` and `--retry-delay-seconds` before analysis starts. A failed description update does not restart analysis.
 - Requires `IMMICH_API_URL` and `IMMICH_API_KEY` environment variables (supports multiple comma-separated keys)
 
 ### Core Features

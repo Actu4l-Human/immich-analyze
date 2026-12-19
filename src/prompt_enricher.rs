@@ -254,15 +254,12 @@ fn calculate_age(birth_date: Option<&str>, photo_date: Option<&str>) -> Option<u
     }
 }
 
-pub async fn enrich_prompt_if_needed(
-    ctx: &ProcessingContext<'_>,
-    asset_id: &Uuid,
-) -> Option<String> {
+pub async fn enrich_prompt_if_needed(ctx: &ProcessingContext, asset_id: &Uuid) -> Option<String> {
     if !ctx.enrich_prompt {
         return None;
     }
     match ctx.data_access.get_asset_metadata(asset_id).await {
-        Ok(metadata) => Some(enrich_prompt(ctx.prompt, metadata)),
+        Ok(metadata) => Some(enrich_prompt(&ctx.prompt, metadata)),
         Err(err) => {
             warn!("Failed to get asset metadata for enrichment of {asset_id}: {err}");
             None
