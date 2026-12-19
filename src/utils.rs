@@ -213,11 +213,11 @@ pub async fn build_final_description(
         return Ok(ai_wrapped);
     }
 
-    let existing = match existing_description {
+    let mut existing = match existing_description {
         Some(desc) => desc,
         None => match data_access.get_description(&analysis.asset_id).await {
             Ok(Some(desc)) => desc,
-            Ok(None) => ai_wrapped.clone(),
+            Ok(None) => return Ok(ai_wrapped),
             Err(err) => {
                 warn!(
                     "Failed to get existing description for asset {}, cannot preserve human text: {}",
@@ -228,12 +228,10 @@ pub async fn build_final_description(
         },
     };
 
-    let re = get_ai_block_pattern();
-    if re.is_match(&existing) {
-        Ok(re
-            .replace(&existing, format!("\n{ai_wrapped}\n"))
-            .trim()
-            .to_owned())
+    if let Some(block) = get_ai_block_pattern().find(&existing) {
+        // Replace only the matched bytes, without interpreting prices as regex captures.
+        existing.replace_range(block.range(), &ai_wrapped);
+        Ok(existing)
     } else {
         Ok(format!("{}\n\n{}", existing.trim(), ai_wrapped))
     }
@@ -285,6 +283,23 @@ pub fn validate_args(args: &crate::args::Args) -> Result<(), Box<dyn Error>> {
             && args.effective_overwrite_policy() == OverwritePolicy::MissingAi
         {
             println!("{}", rust_i18n::t!("warning.disable_ai_wrapper_missing_ai"));
+        }
+
+        if args.max_concurrent == 0 {
+            return Err(ImageAnalysisError::InvalidConfig {
+                error: "Max concurrent must be greater than zero".to_owned(),
+            }
+            .into());
+        }
+
+        if (args.monitor || args.combined)
+            && args.data_access_mode == crate::data_access::DataAccessMode::ImmichApi
+            && args.api_poll_interval == 0
+        {
+            return Err(ImageAnalysisError::InvalidConfig {
+                error: "API poll interval must be greater than zero".to_owned(),
+            }
+            .into());
         }
 
         if args.video_hosts.is_empty() {
@@ -364,8 +379,56 @@ pub fn format_error_chain(err: &dyn Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_video_host;
-    use crate::error::ImageAnalysisError;
+    use super::{build_final_description, validate_args, validate_video_host};
+    use crate::{
+        args::Args, data_access::DataAccess, database::ImageAnalysisResult,
+        error::ImageAnalysisError, immich_api::ImmichApiProvider,
+    };
+    use clap::Parser as _;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn replacing_a_description_preserves_literal_prices_and_human_spacing() {
+        let provider = ImmichApiProvider::new("http://127.0.0.1:1", &["fixture".to_owned()])
+            .expect("valid provider");
+        let access = DataAccess::new_api(Arc::new(provider));
+        let result = ImageAnalysisResult {
+            description: "A $15 sign and a $name label".to_owned(),
+            asset_id: Uuid::nil(),
+        };
+        let mut existing = "Before\n[AI]\nold\n[/AI]\nAfter".to_owned();
+        for _ in 0_u8..2 {
+            existing = build_final_description(&result, &access, true, Some(existing), false)
+                .await
+                .expect("existing text is available locally");
+            assert_eq!(
+                existing,
+                "Before\n[AI]\nA $15 sign and a $name label\n[/AI]\nAfter"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_limits_are_rejected_before_workers_or_timers_start() {
+        let batch = Args::try_parse_from(["immich-analyze", "--max-concurrent", "0"])
+            .expect("numeric arguments");
+        assert!(validate_args(&batch).is_err());
+
+        let monitor = Args::try_parse_from([
+            "immich-analyze",
+            "--monitor",
+            "--data-access-mode",
+            "immich-api",
+            "--api-poll-interval",
+            "0",
+        ])
+        .expect("numeric arguments");
+        assert!(validate_args(&monitor).is_err());
+        let valid = Args::try_parse_from(["immich-analyze", "--max-retries", "0"])
+            .expect("unlimited retry option");
+        assert!(validate_args(&valid).is_ok());
+    }
 
     #[test]
     fn video_host_validation_rejects_unsafe_urls_without_disclosing_credentials() {
