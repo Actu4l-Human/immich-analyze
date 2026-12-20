@@ -3,11 +3,13 @@
 
 use axum::{
     Json, Router,
+    body::Body,
     extract::RawQuery,
     http::{HeaderMap, StatusCode},
-    response::IntoResponse as _,
+    response::{IntoResponse as _, Redirect},
     routing::{get, post, put},
 };
+use futures::{StreamExt as _, stream};
 use immich_analyze::{
     args::ThumbnailSize,
     error::{AnalysisError, Subject},
@@ -760,18 +762,20 @@ async fn get_assets_unions_the_libraries_of_every_key() {
 }
 
 #[tokio::test]
-async fn get_assets_skips_items_without_a_thumbhash() {
-    let kept = Uuid::from_u128(1);
+async fn asset_search_only_accepts_videos_without_thumbnails_when_enabled() {
+    let image = Uuid::from_u128(1);
+    let video = Uuid::from_u128(5);
     let mock = Router::new().route(
         "/api/search/metadata",
         post(move || async move {
             Json(serde_json::json!({
                 "assets": {
                     "items": [
-                        {"id": kept.to_string(), "thumbhash": "hash"},
-                        {"id": Uuid::from_u128(2).to_string()},
-                        {"id": Uuid::from_u128(3).to_string(), "thumbhash": ""},
-                        {"id": Uuid::from_u128(4).to_string(), "thumbhash": null},
+                        {"id": image, "type": "IMAGE", "thumbhash": "hash"},
+                        {"id": Uuid::from_u128(2), "type": "IMAGE"},
+                        {"id": Uuid::from_u128(3), "type": "IMAGE", "thumbhash": ""},
+                        {"id": Uuid::from_u128(4), "type": "IMAGE", "thumbhash": null},
+                        {"id": video, "type": "VIDEO"},
                     ]
                 }
             }))
@@ -780,10 +784,20 @@ async fn get_assets_skips_items_without_a_thumbhash() {
     let (base, server) = spawn_mock_immich(mock).await;
     let provider = provider_with_keys(&base, &["key-one"]);
 
-    let assets = provider.get_assets().await.expect("search");
-
-    assert_eq!(assets.len(), 1, "only the asset with a thumbhash is kept");
-    assert_eq!(assets.first().expect("asset").id, kept);
+    for (provider, expected) in [
+        (provider.clone(), &[image][..]),
+        (provider.with_video_analysis(true), &[image, video][..]),
+    ] {
+        let assets = provider.get_assets().await.expect("batch search");
+        let recent = provider
+            .get_assets_since_timestamp("2024-01-01T00:00:00.000Z")
+            .await
+            .expect("monitor search");
+        for results in [assets, recent] {
+            let ids: Vec<_> = results.into_iter().map(|asset| asset.id).collect();
+            assert_eq!(ids, expected);
+        }
+    }
 
     server.abort();
 }
@@ -916,6 +930,231 @@ async fn get_assets_since_timestamp_sends_the_created_after_filter() {
 }
 
 #[tokio::test]
+async fn materialize_original_rejects_overlimit_fixed_length_and_streamed_bodies() {
+    let known_size = Uuid::from_u128(1);
+    let chunked = Uuid::from_u128(2);
+    let mock = Router::new()
+        .route(
+            &format!("/api/assets/{known_size}/original"),
+            get(|| async { "abcde" }),
+        )
+        .route(
+            &format!("/api/assets/{chunked}/original"),
+            get(|| async {
+                Body::from_stream(stream::iter([Ok::<_, std::io::Error>("ab"), Ok("cde")]))
+            }),
+        );
+    let (base, server) = spawn_mock_immich(mock).await;
+    let provider = provider_with_keys(&base, &["key-one"]);
+    let directory = tempfile::tempdir().expect("temp directory");
+    let destination = directory.path().join("original.bin");
+
+    for asset_id in [known_size, chunked] {
+        let error = provider
+            .materialize_original(&asset_id, &destination, 4, Duration::from_secs(5))
+            .await
+            .expect_err("download must respect the byte cap");
+        assert!(matches!(
+            error,
+            AnalysisError::ProcessingError { asset_id: id, .. } if id == asset_id
+        ));
+        assert_eq!(
+            std::fs::read_dir(directory.path())
+                .expect("read directory")
+                .count(),
+            0
+        );
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn materialize_original_retries_after_a_partial_transfer() {
+    let mock = Router::new().route(
+        &format!("/api/assets/{ASSET_ID}/original"),
+        get(|headers: HeaderMap| async move {
+            match headers
+                .get("x-api-key")
+                .and_then(|value| value.to_str().ok())
+            {
+                Some("key-one") => {
+                    let partial = stream::once(async { Ok::<_, std::io::Error>("abc") });
+                    let truncated = stream::once(async {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+                    });
+                    Body::from_stream(partial.chain(truncated)).into_response()
+                }
+                Some("key-two") => "WXYZ".into_response(),
+                _ => StatusCode::UNAUTHORIZED.into_response(),
+            }
+        }),
+    );
+    let (base, server) = spawn_mock_immich(mock).await;
+    let provider = provider_with_keys(&base, &["key-one", "key-two"]);
+    let directory = tempfile::tempdir().expect("temp directory");
+    let destination = directory.path().join("original.bin");
+
+    let original = provider
+        .materialize_original(
+            &parse_uuid(ASSET_ID),
+            &destination,
+            4,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("second key supplies the full original at the byte limit");
+
+    assert_eq!(original, destination);
+    assert_eq!(std::fs::read(&original).expect("read original"), b"WXYZ");
+    assert_eq!(
+        std::fs::read_dir(directory.path())
+            .expect("read directory")
+            .count(),
+        1
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn materialize_original_rejects_an_empty_body() {
+    let mock = Router::new().route(
+        &format!("/api/assets/{ASSET_ID}/original"),
+        get(|| async { "" }),
+    );
+    let (base, server) = spawn_mock_immich(mock).await;
+    let provider = provider_with_keys(&base, &["key-one"]);
+    let directory = tempfile::tempdir().expect("temp directory");
+    let destination = directory.path().join("original.bin");
+    let asset_id = parse_uuid(ASSET_ID);
+
+    let error = provider
+        .materialize_original(&asset_id, &destination, 16, Duration::from_secs(5))
+        .await
+        .expect_err("no original was downloaded");
+
+    assert_eq!(error, AnalysisError::EmptyFile { asset_id });
+    assert_eq!(
+        std::fs::read_dir(directory.path())
+            .expect("read directory")
+            .count(),
+        0
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn materialize_original_stops_a_stalled_body_with_a_shared_deadline() {
+    let mock = Router::new().route(
+        &format!("/api/assets/{ASSET_ID}/original"),
+        get(|headers: HeaderMap| async move {
+            if headers.get("x-api-key").is_some_and(|key| key == "key-one") {
+                Body::from_stream(
+                    stream::once(async { Ok::<_, std::io::Error>("abc") }).chain(stream::pending()),
+                )
+                .into_response()
+            } else {
+                "another key must not restart the deadline".into_response()
+            }
+        }),
+    );
+    let (base, server) = spawn_mock_immich(mock).await;
+    let provider = provider_with_keys(&base, &["key-one", "key-two"]);
+    let directory = tempfile::tempdir().expect("temp directory");
+    let destination = directory.path().join("original.bin");
+    let asset_id = parse_uuid(ASSET_ID);
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        provider.materialize_original(&asset_id, &destination, 64, Duration::from_millis(100)),
+    )
+    .await
+    .expect("configured timeout must stop the download")
+    .expect_err("a stalled original cannot be published");
+
+    assert!(matches!(
+        error,
+        AnalysisError::HttpClientError { asset_id: Some(id), .. } if id == asset_id
+    ));
+    assert_eq!(
+        std::fs::read_dir(directory.path())
+            .expect("read directory")
+            .count(),
+        0
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn materialize_original_refuses_to_replace_an_existing_destination() {
+    let mock = Router::new().route(
+        &format!("/api/assets/{ASSET_ID}/original"),
+        get(|| async { "original" }),
+    );
+    let (base, server) = spawn_mock_immich(mock).await;
+    let provider = provider_with_keys(&base, &["key-one"]);
+    let directory = tempfile::tempdir().expect("temp directory");
+    let destination = directory.path().join("original.bin");
+    std::fs::write(&destination, "existing").expect("seed destination");
+
+    let error = provider
+        .materialize_original(
+            &parse_uuid(ASSET_ID),
+            &destination,
+            16,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("an existing file must not be overwritten");
+
+    assert!(matches!(error, AnalysisError::ProcessingError { .. }));
+    assert_eq!(
+        std::fs::read(&destination).expect("read destination"),
+        b"existing"
+    );
+    assert_eq!(
+        std::fs::read_dir(directory.path())
+            .expect("read directory")
+            .count(),
+        1
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn materialize_original_does_not_follow_a_redirect_to_another_origin() {
+    let other = Router::new().route("/original", get(|| async { "unexpected original" }));
+    let (other_base, other_server) = spawn_mock_immich(other).await;
+    let mock = Router::new().route(
+        &format!("/api/assets/{ASSET_ID}/original"),
+        get(move || async move { Redirect::temporary(&format!("{other_base}/original")) }),
+    );
+    let (base, server) = spawn_mock_immich(mock).await;
+    let provider = provider_with_keys(&base, &["key-one"]);
+    let directory = tempfile::tempdir().expect("temp directory");
+    let destination = directory.path().join("original.bin");
+    let asset_id = parse_uuid(ASSET_ID);
+
+    let error = provider
+        .materialize_original(&asset_id, &destination, 64, Duration::from_secs(5))
+        .await
+        .expect_err("API keys may only be sent to the configured Immich origin");
+
+    assert!(matches!(
+        error,
+        AnalysisError::HttpError {
+            status: StatusCode::TEMPORARY_REDIRECT,
+            subject: Subject::Asset(id),
+            ..
+        } if id == asset_id
+    ));
+    assert!(!destination.exists());
+    server.abort();
+    other_server.abort();
+}
+
+#[tokio::test]
 async fn get_thumbnail_bytes_returns_the_requested_rendition() {
     let request_queries = Arc::new(Mutex::new(Vec::<String>::new()));
     let mock = Router::new().route(
@@ -995,6 +1234,59 @@ async fn get_thumbnail_bytes_falls_back_to_the_next_key() {
         .expect("the second key succeeds");
 
     assert_eq!(bytes.as_ref(), THUMBNAIL_BYTES);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn get_thumbnail_bytes_rejects_empty_previews() {
+    let mock = Router::new().route("/api/assets/{id}/thumbnail", get(|| async { "" }));
+    let (base, server) = spawn_mock_immich(mock).await;
+    let provider = provider_with_keys(&base, &["key-one"]);
+    let asset_id = parse_uuid(ASSET_ID);
+
+    let error = provider
+        .get_thumbnail_bytes(&asset_id, ThumbnailSize::Preview)
+        .await
+        .expect_err("an empty preview cannot be analyzed");
+
+    assert_eq!(error, AnalysisError::EmptyFile { asset_id });
+    server.abort();
+}
+
+#[tokio::test]
+async fn get_thumbnail_bytes_preserves_transient_errors_over_another_users_not_found() {
+    let mock = Router::new().route(
+        &format!("/api/assets/{ASSET_ID}/thumbnail"),
+        get(|headers: HeaderMap| async move {
+            if headers
+                .get("x-api-key")
+                .is_some_and(|key| key == "key-owner")
+            {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        }),
+    );
+    let (base, server) = spawn_mock_immich(mock).await;
+    let asset_id = parse_uuid(ASSET_ID);
+
+    for keys in [["key-owner", "key-other"], ["key-other", "key-owner"]] {
+        let provider = provider_with_keys(&base, &keys);
+        let error = provider
+            .get_thumbnail_bytes(&asset_id, ThumbnailSize::Preview)
+            .await
+            .expect_err("no key provided a thumbnail");
+        assert!(matches!(
+            error,
+            AnalysisError::HttpError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                subject: Subject::Asset(id),
+                ..
+            } if id == asset_id
+        ));
+    }
 
     server.abort();
 }

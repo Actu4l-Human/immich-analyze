@@ -6,17 +6,25 @@ use crate::{
         image_bytes_to_png_base64, is_model_served,
     },
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use log::{debug, error, info, warn};
-use reqwest::{Client, StatusCode, header::HeaderValue};
+use reqwest::{
+    Client, StatusCode,
+    header::{CONTENT_TYPE, HeaderValue},
+};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU32,
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use tokio::{fs::File, io::AsyncReadExt as _};
 use uuid::Uuid;
+
+pub(crate) const MAX_VIDEO_CLIP_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct ImageAnalysisResult {
@@ -158,10 +166,7 @@ impl Interface {
                 .get("message")
                 .and_then(|msg| msg.get("content"))
                 .and_then(|content| content.as_str()),
-            Self::Llamacpp | Self::OpenRouter => json_value
-                .get("choices")
-                .and_then(|choices| choices.as_array())
-                .and_then(|choices| choices.first())
+            Self::Llamacpp | Self::OpenRouter => first_choice(json_value)
                 .and_then(|choice| choice.get("message"))
                 .and_then(|msg| msg.get("content"))
                 .and_then(|content| content.as_str()),
@@ -224,6 +229,10 @@ impl Interface {
             ]),
         }
     }
+}
+
+fn first_choice(response: &Value) -> Option<&Value> {
+    response.get("choices")?.as_array()?.first()
 }
 
 enum HostCheck {
@@ -417,7 +426,99 @@ impl HostManager {
                 .build_request_body(&self.model_name, prompt, &base64_image);
         drop(base64_image);
 
+        self.execute_request(asset_id, request_body, false).await
+    }
+
+    /// Sends a transcoded MP4 segment to a chat-completions host for analysis.
+    ///
+    /// # Errors
+    /// Returns an error when the clip is missing, empty, or too large, when the
+    /// completion is truncated, or when the host request fails.
+    pub async fn analyze_video_chunk(
+        &self,
+        asset_id: Uuid,
+        clip_path: &Path,
+        prompt: &str,
+        has_audio: bool,
+    ) -> Result<ImageAnalysisResult, AnalysisError> {
+        const PREFIX: &str = "data:video/mp4;base64,";
+        info!(
+            "Starting {:?} analysis for video asset: {asset_id}",
+            self.interface
+        );
+        let clip_error = |err: std::io::Error| AnalysisError::ProcessingError {
+            asset_id,
+            error: format_error_chain(&err),
+        };
+        let oversized = || AnalysisError::ProcessingError {
+            asset_id,
+            error: format!("Video clip exceeds the {MAX_VIDEO_CLIP_BYTES}-byte limit"),
+        };
+
+        let clip = File::open(clip_path).await.map_err(clip_error)?;
+        let size = clip.metadata().await.map_err(clip_error)?.len();
+        if size > MAX_VIDEO_CLIP_BYTES {
+            return Err(oversized());
+        }
+        let mut clip_bytes = Vec::with_capacity(usize::try_from(size).unwrap_or_default());
+        let bytes_read = clip
+            .take(MAX_VIDEO_CLIP_BYTES.saturating_add(1))
+            .read_to_end(&mut clip_bytes)
+            .await
+            .map_err(clip_error)?;
+        if bytes_read == 0 {
+            return Err(AnalysisError::EmptyFile { asset_id });
+        }
+        if u64::try_from(bytes_read).unwrap_or(u64::MAX) > MAX_VIDEO_CLIP_BYTES {
+            return Err(oversized());
+        }
+
+        let encoded_len = bytes_read.div_ceil(3).saturating_mul(4);
+        let mut video_url = String::with_capacity(PREFIX.len().saturating_add(encoded_len));
+        video_url.push_str(PREFIX);
+        STANDARD.encode_string(clip_bytes, &mut video_url);
+        let request_body = serde_json::json!({
+            "model": self.model_name.as_str(),
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "video_url", "video_url": {"url": video_url}},
+                    {"type": "text", "text": prompt}
+                ]
+            }],
+            "modalities": ["text"],
+            "media_io_kwargs": {
+                "video": {
+                    "video_backend": "opencv",
+                    "backend": "pyav",
+                    "num_frames": 32_u32,
+                    "fps": -1_i32,
+                }
+            },
+            "mm_processor_kwargs": {"use_audio_in_video": has_audio},
+            "max_tokens": 512_u32,
+            "stream": false,
+        });
+        drop(video_url);
+
+        self.execute_request(asset_id, request_body, true).await
+    }
+
+    async fn execute_request(
+        &self,
+        asset_id: Uuid,
+        request_body: Value,
+        reject_truncated: bool,
+    ) -> Result<ImageAnalysisResult, AnalysisError> {
         let endpoint = self.interface.endpoint();
+        // Media payloads can be large; keep one serialized body for all attempts.
+        let encoded = Bytes::from(serde_json::to_vec(&request_body).map_err(|err| {
+            AnalysisError::ProcessingError {
+                asset_id,
+                error: format_error_chain(&err),
+            }
+        })?);
+        drop(request_body);
 
         let mut attempt: u32 = 0;
         let mut last_error = None;
@@ -426,7 +527,7 @@ impl HostManager {
 
             if self.max_retries.is_some() || attempt > 1 {
                 info!(
-                    "Retry attempt {}/{} for image {}",
+                    "Retry attempt {}/{} for asset {}",
                     attempt,
                     self.max_retries
                         .map_or_else(|| "∞".to_owned(), |max| max.to_string()),
@@ -450,7 +551,11 @@ impl HostManager {
                 let url = format!("{}{}", host.trim_end_matches('/'), endpoint);
                 info!("Making {:?} request to: {}", self.interface, url);
 
-                let mut request = self.client.post(&url).json(&request_body);
+                let mut request = self
+                    .client
+                    .post(&url)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(encoded.clone());
 
                 if self.interface.supports_bearer_auth() {
                     if let Some(api_key) = &self.api_key {
@@ -512,12 +617,25 @@ impl HostManager {
                                             message: provider_message,
                                         });
                                     }
+                                    if reject_truncated
+                                        && first_choice(&json_value)
+                                            .and_then(|choice| choice.get("finish_reason"))
+                                            .and_then(Value::as_str)
+                                            == Some("length")
+                                    {
+                                        return Err(AnalysisError::ProcessingError {
+                                            asset_id,
+                                            error:
+                                                "AI response was truncated (finish_reason=length)"
+                                                    .to_owned(),
+                                        });
+                                    }
                                     let content = self.interface.parse_response(&json_value);
 
                                     if let Some(raw_description) = content {
                                         let description = raw_description.trim().to_owned();
                                         if description.is_empty() {
-                                            warn!("Empty response for image: {asset_id}");
+                                            warn!("Empty response for asset: {asset_id}");
                                             last_error =
                                                 Some(AnalysisError::EmptyResponse { asset_id });
                                         } else {

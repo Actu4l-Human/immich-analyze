@@ -73,6 +73,23 @@ fn overwrite_policy_takes_precedence_over_the_legacy_flag() {
 }
 
 #[test]
+fn skip_processed_takes_precedence_over_overwrite_settings() {
+    let overwrite_options: [&[&str]; 3] = [
+        &["--overwrite-existing"],
+        &["--overwrite-policy", "all"],
+        &["--overwrite-policy", "missing-ai"],
+    ];
+    for overwrite_args in overwrite_options {
+        let mut options = vec!["--skip-processed"];
+        options.extend_from_slice(overwrite_args);
+        assert_eq!(
+            parse(&options).effective_overwrite_policy(),
+            OverwritePolicy::None
+        );
+    }
+}
+
+#[test]
 fn comma_separated_values_are_split() {
     let args = parse(&["--hosts", "http://a.example.com,http://b.example.com"]);
 
@@ -229,6 +246,86 @@ fn unknown_enum_values_are_rejected() {
 #[test]
 fn validation_accepts_batch_and_monitor_together() {
     assert!(validate_args(&parse(&["--batch", "--monitor"])).is_ok());
+}
+
+#[test]
+fn validation_rejects_excessive_processing_concurrency() {
+    let excessive = usize::MAX.to_string();
+    assert!(validate_args(&parse(&["--max-concurrent", &excessive])).is_err());
+}
+
+#[test]
+fn validation_rejects_zero_poll_interval_only_for_monitoring() {
+    for monitor_flag in ["--monitor", "--combined"] {
+        assert!(validate_args(&parse(&[monitor_flag, "--api-poll-interval", "0"])).is_err());
+    }
+    assert!(validate_args(&parse(&["--batch", "--api-poll-interval", "0"])).is_ok());
+}
+
+#[test]
+fn video_options_accept_multiple_hosts_and_large_byte_limits() {
+    let args = parse(&[
+        "--video-hosts",
+        "http://localhost:8080,https://example.com/model-gateway/",
+        "--video-model-name",
+        "custom-video-model",
+        "--video-api-key",
+        "test-video-key",
+        "--video-prompt",
+        "Describe this clip.",
+        "--video-max-concurrent",
+        "2",
+        "--video-max-bytes",
+        "4294967296",
+    ]);
+    assert_eq!(
+        args.video_hosts,
+        [
+            "http://localhost:8080",
+            "https://example.com/model-gateway/"
+        ]
+    );
+    assert_eq!(args.video_model_name, "custom-video-model");
+    assert_eq!(args.video_api_key.as_deref(), Some("test-video-key"));
+    assert_eq!(args.video_prompt, "Describe this clip.");
+    assert_eq!(args.video_max_concurrent, 2_usize);
+    assert_eq!(args.video_max_bytes, 1_u64 << 32_u32);
+    validate_args(&args).expect("video hosts may include a reverse-proxy base path");
+}
+
+#[test]
+fn video_host_validation_rejects_invalid_urls_without_disclosing_credentials() {
+    for host in [
+        "",
+        "http://[",
+        "ftp://example.com",
+        "https://example.com?key=sentinel-password",
+        "https://example.com#sentinel-password",
+        "https://example.com/v1/",
+        "https://example.com,,https://other.example.com",
+        "https://user:sentinel-password@example.com",
+    ] {
+        let args = parse(&["--video-hosts", host]);
+        let error = validate_args(&args).expect_err("invalid video host should fail startup");
+        assert!(!error.to_string().contains("sentinel-password"));
+    }
+}
+
+#[test]
+fn video_limits_are_validated_only_when_video_hosts_are_configured() {
+    let excessive_concurrency = usize::MAX.to_string();
+    for (flag, value) in [
+        ("--video-model-name", " "),
+        ("--video-prompt", " "),
+        ("--video-max-concurrent", "0"),
+        ("--video-max-concurrent", excessive_concurrency.as_str()),
+        ("--video-max-bytes", "0"),
+    ] {
+        let disabled = parse(&[flag, value]);
+        validate_args(&disabled).expect("unused video settings should not block image analysis");
+        let enabled = parse(&["--video-hosts", "http://localhost:8080", flag, value]);
+        assert!(validate_args(&enabled).is_err(), "{flag} accepted {value}");
+    }
 }
 
 #[test]

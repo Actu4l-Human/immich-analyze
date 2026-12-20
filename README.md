@@ -1,12 +1,14 @@
 # Immich Analyze
 
-AI-powered image description generator for Immich photo management system
+AI-powered image and video descriptions for Immich
 
 ## Overview
 
 Immich Analyze automatically generates detailed descriptions for images in your Immich library using AI vision models via **Ollama**, **llama.cpp server**, or **OpenRouter**. This enhances search capabilities and organization by providing semantic understanding of image content.
 
-The application uses the Immich API (requires `IMMICH_API_URL` + `IMMICH_API_KEY`; supports multiple comma-separated keys for multi-user setups)
+This fork adds optional full-duration video and audio analysis with [Qwen-Omni](#local-qwen-omni-with-a-remote-immich-server). Build from this checkout for these features; upstream images and crates do not include them.
+
+**Upgrading:** Immich access now requires `IMMICH_API_URL` and `IMMICH_API_KEY` (multiple comma-separated keys are supported). Direct database access and filesystem monitoring have been removed. Switch to the API before upgrading a database-mode installation.
 
 **Documentation:** [Configuration reference](docs/configuration.md) | [On-demand API mode](docs/api-mode.md)
 
@@ -36,7 +38,85 @@ The application uses the Immich API (requires `IMMICH_API_URL` + `IMMICH_API_KEY
 
 ## Installation
 
-### Docker Compose (Recommended)
+### Local Qwen-Omni with a remote Immich server
+
+The included [`docker-compose.yaml`](docker-compose.yaml) starts two local services:
+
+- **qwen-omni**: built from pinned vLLM-Omni 0.28.0 with the [Intel AutoRound 4-bit Qwen3-Omni checkpoint](https://huggingface.co/Intel/Qwen3-Omni-30B-A3B-Instruct-int4-AutoRound).
+- **immich-analyze**: built from this checkout, with FFmpeg/ffprobe included, reading assets and updating descriptions through your remote Immich API.
+
+The local Qwen image includes a focused correction for an upstream INC parser-ownership bug that otherwise selects unquantized expert layers. Its build checks that expert weights remain 4-bit and router gates remain 16-bit. The fix changes metadata ownership only; it does not rewrite the checkpoint or disable audio understanding. See [`deploy/Dockerfile.qwen-omni`](deploy/Dockerfile.qwen-omni) and its checked patch script.
+
+No local Immich, PostgreSQL, Redis, external Docker network, or library mount is needed. Both image and video analysis use the same local model under the served name `qwen-omni`. The `llamacpp` interface setting selects the compatible OpenAI HTTP format; it does not start a separate llama.cpp server.
+
+**Prerequisites**
+
+- NVIDIA GPU access from Linux containers: Docker Desktop with WSL2/GPU support on Windows, or Docker Engine with NVIDIA Container Toolkit on Linux.
+- A single-GPU, 32 GB-class deployment target, enough Docker disk space for the image/model cache, and sufficient system memory. Close competing GPU workloads. The supplied configuration quantizes the thinker and omits speech-generation stages; actual capacity still depends on the checkpoint and input.
+- Outbound access to Hugging Face for the first model download and to your remote Immich origin. Use trusted HTTPS for Immich; TLS verification remains enabled.
+- An Immich API key with asset/search read, original-file download, and description-update permissions. Start with a restricted test user's library: batch/combined mode enumerates all assets visible to the supplied key.
+
+**Configure and start**
+
+Copy `.env.example` to `.env`:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+On Linux, use `cp .env.example .env`. Set `IMMICH_API_URL` to the remote origin, such as `https://photos.example.com` (do not append `/api`), and set `IMMICH_API_KEY`. Multiple user keys can be comma-separated. `.env` is excluded from Git and the Docker build context.
+
+```bash
+docker compose config --quiet
+docker pull vllm/vllm-omni:v0.28.0
+docker compose up -d --build --wait --wait-timeout 7200
+docker compose ps
+docker compose logs -f qwen-omni immich-analyze
+```
+
+The first startup downloads weights into the `qwen-omni-cache` volume and may take a while. The analyzer waits for model health; subsequent starts reuse the cache. Immich credentials are supplied only to the analyzer, and the optional `HF_TOKEN` only to the model service.
+
+The model API is bound to **127.0.0.1:8091** by default. It is unauthenticated and intended for this machine only; do not publish it on all network interfaces. `QWEN_OMNI_PORT` changes the host port. Containers use `http://qwen-omni:8091`, not localhost or your remote Immich hostname.
+
+Check the model list with `curl.exe http://127.0.0.1:8091/v1/models` on Windows, or `curl` on Linux. It should list `qwen-omni`. A direct PowerShell usage example:
+
+```powershell
+$body = @{
+    model = "qwen-omni"
+    modalities = @("text")
+    messages = @(@{ role = "user"; content = "What is 2 + 3? Answer with the number." })
+    max_tokens = 64
+    stream = $false
+} | ConvertTo-Json -Depth 6
+$response = Invoke-RestMethod -Uri http://127.0.0.1:8091/v1/chat/completions `
+    -Method Post -ContentType application/json -Body $body
+$response.choices[0].message.content
+```
+
+**Modes and description safety**
+
+The default `IMMICH_ANALYZE_MODE=batch,monitor` processes existing eligible assets while monitoring for new uploads. Set `monitor` to handle only assets added after initial synchronization. For a one-off batch, stop the long-running analyzer first:
+
+```bash
+docker compose stop immich-analyze
+docker compose run --rm -e IMMICH_ANALYZE_MODE=batch immich-analyze
+# Resume the mode configured in .env:
+docker compose up -d immich-analyze
+```
+
+Existing descriptions are skipped by default (`IMMICH_ANALYZE_OVERWRITE_POLICY=none`), including older poster-frame descriptions. `IMMICH_ANALYZE_SKIP_PROCESSED=true` enforces that rule even with an overwrite flag. Cleared descriptions remain eligible. `missing-ai` processes only assets without an `[AI]` block. This Compose setup preserves human text outside those blocks. Do not run a second batch alongside the active analyzer.
+
+Videos are read from originals, not thumbnails, and processed sequentially in 30-second segments with up to 32 uniformly sampled source frames per segment. The first audio track is analyzed for speech and non-speech content; a missing audio track is valid. Descriptions contain video-relative timestamp ranges. A corrupt/oversized file, failed segment, or truncated model response leaves the existing description unchanged rather than storing a partial result or falling back to a poster frame.
+
+The default original-video limit is 2 GiB (`IMMICH_ANALYZE_VIDEO_MAX_BYTES`), with one active video per process. Temporary media is disk-backed and cleaned after processing. GPU placement/context settings are in [`deploy/qwen-omni.yaml`](deploy/qwen-omni.yaml); those values are literal YAML, not `.env` substitutions. `QWEN_OMNI_GPU_ID` selects the host GPU, which appears as GPU 0 inside the container. Override `QWEN_OMNI_MODEL` only with a compatible Qwen3-Omni checkpoint. Thinker-only deployment disables audio **generation**, not audio **understanding**.
+
+```bash
+docker compose down
+```
+
+Normal shutdown retains the model cache. Do not use `down -v` unless you intentionally want to remove the downloaded weights.
+
+### Existing Immich stack with upstream image analysis
 
 To integrate Immich Analyze into your Immich setup, use the following `docker-compose.yaml` file:
 
@@ -278,4 +358,4 @@ See [Behavior Notes](docs/configuration.md#behavior-notes) for retry/failover an
 - [x] Add tests
 - [ ] Add JWT support
 - [ ] Add NixOS service module
-- [ ] Add video support
+- [x] Add video and audio analysis in this fork

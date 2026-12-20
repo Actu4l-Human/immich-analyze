@@ -7,14 +7,15 @@
 use crate::{
     args::Args,
     error::{AnalysisError, SubmitError},
-    health::mark_activity,
+    health::{mark_activity, sleep_with_activity},
     host_manager::{HostManager, ImageAnalysisResult},
     immich_api::{ApiProvider, AssetRef},
     progress::Indicator,
-    prompt_enricher::enrich_prompt_if_needed,
+    prompt_enricher::{enrich_prompt, enrich_prompt_if_needed},
     utils::{
         OverwriteDecision, blocked_marker_text, build_final_description, check_overwrite_policy,
     },
+    video_analysis::VideoAnalyzer,
 };
 use futures::{Stream, StreamExt as _, stream::FuturesUnordered};
 use std::{
@@ -109,7 +110,12 @@ impl Runner {
     ///
     /// A queue capacity of `0` makes the job queue unbounded.
     #[must_use]
-    pub fn spawn(args: Args, provider: Arc<ApiProvider>, host_manager: Arc<HostManager>) -> Self {
+    pub fn spawn(
+        args: Args,
+        provider: Arc<ApiProvider>,
+        host_manager: Arc<HostManager>,
+        video_analyzer: Option<VideoAnalyzer>,
+    ) -> Self {
         let (tx, rx) = if args.queue_capacity == 0 {
             let (tx, rx) = mpsc::unbounded_channel();
             (JobSender::Unbounded(tx), JobReceiver::Unbounded(rx))
@@ -122,6 +128,7 @@ impl Runner {
                 args,
                 provider,
                 host_manager,
+                video_analyzer,
             }
             .run(rx),
         );
@@ -277,6 +284,7 @@ struct Worker {
     args: Args,
     provider: Arc<ApiProvider>,
     host_manager: Arc<HostManager>,
+    video_analyzer: Option<VideoAnalyzer>,
 }
 
 impl Worker {
@@ -302,12 +310,71 @@ impl Worker {
             job.reply.send(JobUpdate::Finished(result)).await;
     }
 
-    /// The one per-asset pipeline: Smart Search wait, thumbnail download, overwrite
-    /// policy, prompt enrichment, analysis, description build and write-back.
+    // Only retry the preview read, never replay an analysis or an ambiguous write.
+    async fn load_preview(&self, asset_id: Uuid) -> Result<bytes::Bytes, AnalysisError> {
+        let mut attempt = 1_u32;
+        loop {
+            match self
+                .provider
+                .get_thumbnail_bytes(&asset_id, self.args.thumbnail_size)
+                .await
+            {
+                Err(err)
+                    if err.is_retryable()
+                        && (self.args.max_retries == 0 || attempt < self.args.max_retries) =>
+                {
+                    log::warn!("Retrying preview download for {asset_id} after attempt {attempt}");
+                    sleep_with_activity(std::time::Duration::from_secs(
+                        self.args.retry_delay_seconds,
+                    ))
+                    .await;
+                    attempt = attempt.saturating_add(1);
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn analyze_media(&self, asset_id: Uuid) -> Result<ImageAnalysisResult, AnalysisError> {
+        let args = &self.args;
+        let (video, asset_metadata) = if let Some(analyzer) = &self.video_analyzer {
+            let metadata = self.provider.get_asset_metadata(&asset_id).await?;
+            let selected = match metadata.r#type.as_deref() {
+                Some("VIDEO") => Some(analyzer),
+                Some("IMAGE") => None,
+                _ => {
+                    return Err(AnalysisError::ProcessingError {
+                        asset_id,
+                        error: "Asset type is missing or unsupported for media analysis".to_owned(),
+                    });
+                }
+            };
+            (selected, Some(metadata))
+        } else {
+            (None, None)
+        };
+        let prompt = video.map_or(args.prompt.as_str(), VideoAnalyzer::prompt);
+        let enriched = if let Some(metadata) = asset_metadata {
+            args.enrich_prompt.then(|| enrich_prompt(prompt, metadata))
+        } else {
+            enrich_prompt_if_needed(&self.provider, prompt, args.enrich_prompt, &asset_id).await
+        };
+        let final_prompt = enriched.as_deref().unwrap_or(prompt);
+        if let Some(analyzer) = video {
+            return analyzer
+                .analyze(&self.provider, asset_id, final_prompt)
+                .await;
+        }
+        let image_data = self.load_preview(asset_id).await?;
+        self.host_manager
+            .analyze_image(image_data, final_prompt, asset_id)
+            .await
+    }
+
+    /// Check the overwrite policy before downloading or analyzing any media.
     async fn process_asset(&self, asset_id: Uuid) -> Result<ImageAnalysisResult, AnalysisError> {
         let args = &self.args;
         let provider = self.provider.as_ref();
-        let host_manager = self.host_manager.as_ref();
 
         if args.wait_for_smart_search {
             provider
@@ -317,10 +384,6 @@ impl Worker {
                 )
                 .await;
         }
-
-        let image_data = provider
-            .get_thumbnail_bytes(&asset_id, args.thumbnail_size)
-            .await?;
 
         let existing_description =
             match check_overwrite_policy(provider, &asset_id, args.effective_overwrite_policy())
@@ -336,15 +399,7 @@ impl Worker {
                 OverwriteDecision::PreserveExisting(desc) => Some(desc),
             };
 
-        let final_prompt =
-            enrich_prompt_if_needed(provider, &args.prompt, args.enrich_prompt, &asset_id)
-                .await
-                .unwrap_or_else(|| args.prompt.clone());
-
-        let (analysis, rejected) = match host_manager
-            .analyze_image(image_data, &final_prompt, asset_id)
-            .await
-        {
+        let (analysis, rejected) = match self.analyze_media(asset_id).await {
             Ok(analysis) => (analysis, false),
             Err(AnalysisError::ProviderRejected {
                 status, message, ..

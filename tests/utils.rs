@@ -392,28 +392,26 @@ async fn build_final_description_replaces_an_existing_ai_block() {
 
     assert_eq!(
         description,
-        "Human note\n\n[AI]\nnew text\n[/AI]\n\nTrailing note"
+        "Human note\n[AI]\nnew text\n[/AI]\nTrailing note"
     );
 }
 
 #[tokio::test]
-async fn build_final_description_keeps_dollar_signs_when_replacing_an_ai_block() {
-    let existing = "Human note\n[AI]\nold text\n[/AI]".to_owned();
+async fn replacing_an_ai_block_is_literal_and_preserves_human_spacing() {
+    let mut existing = "  Human note\n[AI]\nold text\n[/AI]\nTrailing note\n".to_owned();
+    let analysis = analysis("Price $0.0012, then $12.78 and ${name}");
+    let provider = unreachable_provider();
 
-    let description = build_final_description(
-        &analysis("Price $0.0012, then $12.78 and ${name}"),
-        &unreachable_provider(),
-        true,
-        Some(existing),
-        false,
-    )
-    .await
-    .expect("no lookup needed");
+    for _ in 0_u8..2 {
+        existing = build_final_description(&analysis, &provider, true, Some(existing), false)
+            .await
+            .expect("no lookup needed");
 
-    assert_eq!(
-        description,
-        "Human note\n\n[AI]\nPrice $0.0012, then $12.78 and ${name}\n[/AI]"
-    );
+        assert_eq!(
+            existing,
+            "  Human note\n[AI]\nPrice $0.0012, then $12.78 and ${name}\n[/AI]\nTrailing note\n"
+        );
+    }
 }
 
 #[tokio::test]

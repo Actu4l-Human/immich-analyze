@@ -30,5 +30,6 @@ pub mod progress;
 pub mod prompt_enricher;
 pub mod runner;
 pub mod utils;
+pub mod video_analysis;
 
 rust_i18n::i18n!("locales", fallback = "en");

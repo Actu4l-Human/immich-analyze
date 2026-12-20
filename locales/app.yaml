@@ -64,8 +64,8 @@ main.asset_descriptions_updated:
   en: " All updates completed"
   ru: " Все обновления завершены"
 main.immich_api_connected:
-  en: " Connected to Immich API: %{api_url} (using %{key_count} API key(s))"
-  ru: " Подключено к Immich API: %{api_url} (используется %{key_count} ключ(ей) API)"
+  en: " Connected to Immich API (using %{key_count} API key(s))"
+  ru: " Подключено к Immich API (используется %{key_count} ключ(ей) API)"
 main.processing_existing_images:
   en: " Processing existing images..."
   ru: " Обработка существующих изображений..."
@@ -230,6 +230,12 @@ error.api_token_required:
 error.max_concurrent_zero:
   en: "Processing requires --max-concurrent greater than zero"
   ru: "Обработка требует --max-concurrent больше нуля"
+error.max_concurrent_too_large:
+  en: "--max-concurrent must not exceed %{max}"
+  ru: "--max-concurrent не должен превышать %{max}"
+error.api_poll_interval_zero:
+  en: "Monitoring requires --api-poll-interval greater than zero"
+  ru: "Для мониторинга требуется --api-poll-interval больше нуля"
 error.job_queue_full:
   en: "Job queue is full"
   ru: "Очередь заданий заполнена"

@@ -51,7 +51,7 @@ fn state(base: &str, extra_args: &[&str]) -> Arc<State> {
         args.max_image_size,
     ));
     let provider = Arc::new(ApiProvider::new(base, &["immich-key".to_owned()]).expect("provider"));
-    let runner = Runner::spawn(args.clone(), provider, hosts);
+    let runner = Runner::spawn(args.clone(), provider, hosts, None);
     Arc::new(State::new(args, runner))
 }
 
@@ -271,25 +271,30 @@ async fn full_queue_rejects_requests_with_429() {
     let png = test_png();
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let hit = Arc::new(Mutex::new(Some(started_tx)));
-    let mock = Router::new().route(
-        "/api/assets/{id}/thumbnail",
-        get({
-            let hit_clone = Arc::clone(&hit);
-            move || {
-                let hit_handler = Arc::clone(&hit_clone);
-                let thumbnail = png.clone();
-                async move {
-                    let sender = hit_handler.lock().await.take();
-                    if let Some(tx) = sender {
-                        let _: Result<(), _> = tx.send(());
+    let mock = Router::new()
+        .route(
+            "/api/assets/{id}",
+            get(|| async { Json(serde_json::json!({"id": ID, "exifInfo": {}})) }),
+        )
+        .route(
+            "/api/assets/{id}/thumbnail",
+            get({
+                let hit_clone = Arc::clone(&hit);
+                move || {
+                    let hit_handler = Arc::clone(&hit_clone);
+                    let thumbnail = png.clone();
+                    async move {
+                        let sender = hit_handler.lock().await.take();
+                        if let Some(tx) = sender {
+                            let _: Result<(), _> = tx.send(());
+                        }
+                        // Never respond so the single worker stays busy.
+                        std::future::pending::<()>().await;
+                        thumbnail
                     }
-                    // Never respond so the single worker stays busy.
-                    std::future::pending::<()>().await;
-                    thumbnail
                 }
-            }
-        }),
-    );
+            }),
+        );
     let (base, server) = spawn_mock_immich(mock).await;
     let app = router(state(
         &base,
@@ -389,7 +394,7 @@ async fn submitted_asset_is_analyzed_and_written_back_without_library_search() {
             }),
         )
         .route(
-            "/api/assets/00000000-0000-0000-0000-000000000000/thumbnail",
+            "/api/assets/00000000-0000-0000-0000-000000000000",
             get(|| async { StatusCode::NOT_FOUND }),
         )
         .fallback({

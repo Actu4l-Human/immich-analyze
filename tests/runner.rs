@@ -31,7 +31,13 @@ const fn asset(id: Uuid) -> AssetRef {
 }
 
 fn spawn_runner(base: &str, extra_args: &[&str]) -> Runner {
-    let mut cli = vec!["immich-analyze", "--max-retries", "1"];
+    let mut cli = vec![
+        "immich-analyze",
+        "--max-retries",
+        "2",
+        "--retry-delay-seconds",
+        "0",
+    ];
     cli.extend(extra_args);
     let args = Args::try_parse_from(cli).expect("test arguments");
     let hosts = Arc::new(HostManager::new(
@@ -50,7 +56,7 @@ fn spawn_runner(base: &str, extra_args: &[&str]) -> Runner {
         args.max_image_size,
     ));
     let provider = Arc::new(ApiProvider::new(base, &["immich-key".to_owned()]).expect("provider"));
-    Runner::spawn(args, provider, hosts)
+    Runner::spawn(args, provider, hosts, None)
 }
 
 fn test_png() -> Vec<u8> {
@@ -74,6 +80,38 @@ async fn spawn_mock_immich(routes: Router) -> (String, tokio::task::JoinHandle<(
         axum::serve(listener, with_chat).await.expect("mock server");
     });
     (base, server)
+}
+
+#[tokio::test]
+async fn preview_retries_stop_at_the_configured_attempt_limit() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&requests);
+    let mock = Router::new()
+        .route(
+            "/api/assets/{id}",
+            get(|Path(id): Path<Uuid>| async move {
+                Json(serde_json::json!({"id": id, "exifInfo": {}}))
+            }),
+        )
+        .route(
+            "/api/assets/{id}/thumbnail",
+            get(move || {
+                hits.fetch_add(1, Ordering::SeqCst);
+                async { StatusCode::SERVICE_UNAVAILABLE }
+            }),
+        );
+    let (base, server) = spawn_mock_immich(mock).await;
+    let runner = spawn_runner(&base, &[]);
+    let result = runner.analyze(Uuid::nil()).await.expect("submission");
+    assert!(matches!(
+        result,
+        Err(immich_analyze::error::AnalysisError::HttpError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            ..
+        })
+    ));
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    server.abort();
 }
 
 #[tokio::test]

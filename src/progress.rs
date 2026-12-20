@@ -45,7 +45,7 @@ impl Indicator {
             .current
             .saturating_mul(100)
             .checked_div(self.total)
-            .unwrap_or(0)
+            .unwrap_or(100)
             .min(100)
             .try_into()
             .unwrap_or(100);
@@ -59,7 +59,12 @@ impl Indicator {
                 "[{:3}%] {}/{} ({}s)",
                 progress, self.total, self.total, elapsed
             );
-            println!("   {}", self.finish_message);
+            let message = if self.current_message.is_empty() {
+                &self.finish_message
+            } else {
+                &self.current_message
+            };
+            println!("   {message}");
         } else if self.current_message.is_empty() {
             println!(
                 "[{:3}%] {}/{} ({}s, ETA: {}s)",

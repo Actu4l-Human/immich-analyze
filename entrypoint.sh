@@ -77,6 +77,7 @@ elif [ -n "$IMMICH_ANALYZE_OLLAMA_HOSTS" ]; then
 fi
 
 # api_key are read from env by clap - no need to pass explicitly
+# IMMICH_ANALYZE_SKIP_PROCESSED is read directly from env by clap - no need to pass explicitly
 
 if [ -n "$IMMICH_ANALYZE_MODEL_NAME" ]; then
     args+=("--model-name" "$IMMICH_ANALYZE_MODEL_NAME")
@@ -89,6 +90,25 @@ fi
 if [ -n "$IMMICH_ANALYZE_PROMPT" ]; then
     args+=("--prompt" "$IMMICH_ANALYZE_PROMPT")
 fi
+
+# Video hosts enable original-video analysis. Keep numeric values verbatim so
+# invalid configuration is rejected by clap rather than silently ignored.
+if [ -n "$IMMICH_ANALYZE_VIDEO_HOSTS" ]; then
+    args+=("--video-hosts" "$IMMICH_ANALYZE_VIDEO_HOSTS")
+fi
+if [ -n "$IMMICH_ANALYZE_VIDEO_MODEL_NAME" ]; then
+    args+=("--video-model-name" "$IMMICH_ANALYZE_VIDEO_MODEL_NAME")
+fi
+if [ -n "$IMMICH_ANALYZE_VIDEO_PROMPT" ]; then
+    args+=("--video-prompt" "$IMMICH_ANALYZE_VIDEO_PROMPT")
+fi
+if [ -n "$IMMICH_ANALYZE_VIDEO_MAX_CONCURRENT" ]; then
+    args+=("--video-max-concurrent" "$IMMICH_ANALYZE_VIDEO_MAX_CONCURRENT")
+fi
+if [ -n "$IMMICH_ANALYZE_VIDEO_MAX_BYTES" ]; then
+    args+=("--video-max-bytes" "$IMMICH_ANALYZE_VIDEO_MAX_BYTES")
+fi
+# IMMICH_ANALYZE_VIDEO_API_KEY is read directly from env by clap.
 
 if [ -n "$IMMICH_ANALYZE_OVERWRITE_POLICY" ]; then
     args+=("--overwrite-policy" "$IMMICH_ANALYZE_OVERWRITE_POLICY")

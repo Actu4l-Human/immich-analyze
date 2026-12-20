@@ -6,16 +6,17 @@ use crate::{
 };
 use bytes::Bytes;
 use log::{debug, error, info, warn};
-use reqwest::{Client, StatusCode, header::HeaderValue};
+use reqwest::{Client, Response, StatusCode, header::HeaderValue, redirect::Policy};
 use serde::Deserialize;
 use std::{
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
+use tokio::{fs::File, io::AsyncWriteExt as _, sync::Mutex};
 use url::Url;
 use uuid::Uuid;
 
@@ -122,9 +123,17 @@ struct AssetSearchResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AssetSearchResult {
-    items: Vec<AssetResponse>,
+    items: Vec<AssetSearchItem>,
     #[serde(default)]
     next_page: Option<String>,
+}
+
+/// Search needs only the fields used to determine eligibility.
+#[derive(Debug, Deserialize)]
+struct AssetSearchItem {
+    id: String,
+    r#type: Option<String>,
+    thumbhash: Option<String>,
 }
 
 /// Response of `GET /api/jobs`; only the Smart Search queue is read.
@@ -159,6 +168,7 @@ pub struct ApiProvider {
     clients: Vec<Client>,
     /// Base URL of the Immich server (e.g., "<https://immich.example.com>")
     base_url: Url,
+    video_analysis: bool,
     /// Serializes Smart Search status polling across concurrent users of this provider
     smart_search_wait: Arc<Mutex<()>>,
     /// Incremented whenever a status poll finds the queue idle
@@ -170,7 +180,7 @@ pub struct ApiProvider {
 impl std::fmt::Debug for ApiProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ApiProvider")
-            .field("base_url", &self.base_url)
+            .field("origin", &self.base_url.origin())
             .field("clients", &format!("{} clients", self.clients.len()))
             .finish_non_exhaustive()
     }
@@ -198,12 +208,25 @@ impl ApiProvider {
             .iter()
             .map(|api_key| {
                 let mut headers = default_headers();
-                let header_value =
+                let mut header_value =
                     HeaderValue::from_str(api_key).map_err(|_| AnalysisError::InvalidApiKey)?;
+                header_value.set_sensitive(true);
                 headers.insert("x-api-key", header_value);
 
                 Client::builder()
                     .default_headers(headers)
+                    // Reqwest's default credential stripping does not cover x-api-key.
+                    .redirect(Policy::custom(|attempt| {
+                        if attempt
+                            .previous()
+                            .first()
+                            .is_some_and(|initial| attempt.url().origin() == initial.origin())
+                        {
+                            Policy::default().redirect(attempt)
+                        } else {
+                            attempt.stop()
+                        }
+                    }))
                     .timeout(Duration::from_secs(30))
                     .build()
                     .map_err(|err| AnalysisError::HttpClientError {
@@ -222,10 +245,25 @@ impl ApiProvider {
         Ok(Self {
             clients,
             base_url,
+            video_analysis: false,
             smart_search_wait: Arc::new(Mutex::new(())),
             smart_search_idle_epoch: Arc::new(AtomicU64::new(0)),
             smart_search_disabled: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Includes videos without generated thumbnails when analyzing original videos.
+    #[must_use]
+    pub const fn with_video_analysis(mut self, enabled: bool) -> Self {
+        self.video_analysis = enabled;
+        self
+    }
+
+    fn record_asset_read_failure(last_error: &mut Option<AnalysisError>, failure: AnalysisError) {
+        // A different library's 404 must not mask a transient failure from the owner.
+        if !last_error.as_ref().is_some_and(AnalysisError::is_retryable) {
+            *last_error = Some(failure);
+        }
     }
 
     /// Waits for the Immich server to become reachable by pinging `/api/server/ping`.
@@ -444,9 +482,9 @@ impl ApiProvider {
     /// Fetches the analyzable assets from the Immich library.
     ///
     /// Calls `POST /api/search/metadata` (requires `asset.read` permission).
-    /// Assets whose `thumbhash` is missing are skipped.
+    /// Skips assets without generated thumbnails unless original video analysis is enabled
+    /// and the asset is a video.
     /// Fully paginates each API key separately (multi-user support).
-    /// Tries all keys for each page request on failure.
     ///
     /// # Returns
     /// `Vec<AssetRef>` containing the IDs of the analyzable assets.
@@ -466,9 +504,9 @@ impl ApiProvider {
     /// Calls `POST /api/search/metadata` (requires `asset.read` permission).
     /// Uses the `createdAfter` filter to retrieve only assets added to Immich
     /// after the specified date. This is useful for incremental polling in monitor mode.
-    /// Assets whose `thumbhash` is missing are skipped.
+    /// Skips assets without generated thumbnails unless original video analysis is enabled
+    /// and the asset is a video.
     /// Fully paginates each API key separately (multi-user support).
-    /// Tries all keys for each page request on failure.
     ///
     /// # Arguments
     /// * `since` - ISO 8601 formatted datetime string (e.g., "2024-01-15T10:30:00.000Z")
@@ -504,9 +542,6 @@ impl ApiProvider {
     }
 
     /// Shared paginated search across all clients.
-    ///
-    /// Calls `POST /api/search/metadata` (requires `asset.read` permission).
-    /// Assets whose `thumbhash` is missing are skipped.
     async fn search_assets_paginated(
         &self,
         since: Option<String>,
@@ -577,7 +612,9 @@ impl ApiProvider {
                 }
 
                 for item in search_result.assets.items {
-                    if item.thumbhash.is_none_or(|hash| hash.is_empty()) {
+                    let analyzes_original =
+                        self.video_analysis && item.r#type.as_deref() == Some("VIDEO");
+                    if !analyzes_original && item.thumbhash.is_none_or(|hash| hash.is_empty()) {
                         skipped = skipped.saturating_add(1);
                         debug!("Skipping asset {} without a generated thumbnail", item.id);
                         continue;
@@ -605,6 +642,141 @@ impl ApiProvider {
         Ok(all_assets)
     }
 
+    /// Downloads the original into an unused `destination` in the caller's scratch directory.
+    ///
+    /// Calls `GET /api/assets/{id}/original` (requires `asset.download` permission).
+    /// Streams at most `max_bytes` to disk and shares the `timeout` across API keys. Only a
+    /// complete, nonempty original is published, and an existing destination is not overwritten.
+    ///
+    /// # Errors
+    /// Returns [`AnalysisError::InvalidConfig`] if the URL cannot be built,
+    /// [`AnalysisError::HttpClientError`] on transport failure or timeout,
+    /// [`AnalysisError::HttpError`] on an unexpected status, [`AnalysisError::EmptyFile`] for an
+    /// empty original, or [`AnalysisError::ProcessingError`] if the size limit or a file operation fails.
+    pub async fn materialize_original(
+        &self,
+        asset_id: &Uuid,
+        destination: &Path,
+        max_bytes: u64,
+        timeout: Duration,
+    ) -> Result<PathBuf, AnalysisError> {
+        let url = self
+            .base_url
+            .join(&format!("/api/assets/{asset_id}/original"))
+            .map_err(|err| AnalysisError::InvalidConfig {
+                error: format_error_chain(&err),
+            })?;
+        let directory = destination
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let temporary_path = tokio::time::timeout(
+            timeout,
+            self.download_original(*asset_id, &url, directory, max_bytes, timeout),
+        )
+        .await
+        .map_err(|_| AnalysisError::HttpClientError {
+            asset_id: Some(*asset_id),
+            error: "Original download timed out".to_owned(),
+        })??;
+
+        temporary_path
+            .persist_noclobber(destination)
+            .map_err(|err| AnalysisError::ProcessingError {
+                asset_id: *asset_id,
+                error: format_error_chain(&err.error),
+            })?;
+        Ok(destination.to_path_buf())
+    }
+
+    async fn download_original(
+        &self,
+        asset_id: Uuid,
+        url: &Url,
+        directory: &Path,
+        max_bytes: u64,
+        timeout: Duration,
+    ) -> Result<tempfile::TempPath, AnalysisError> {
+        let mut last_error = None;
+        for client in &self.clients {
+            let failure = match client.get(url.clone()).timeout(timeout).send().await {
+                Ok(response) if response.status() == StatusCode::OK => {
+                    match Self::stream_original(response, asset_id, directory, max_bytes).await {
+                        Ok(path) => return Ok(path),
+                        Err(err @ AnalysisError::HttpClientError { .. }) => err,
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok(response) => AnalysisError::HttpError {
+                    status: response.status(),
+                    subject: Subject::Asset(asset_id),
+                    response: "Expected a complete original".to_owned(),
+                },
+                Err(err) => AnalysisError::HttpClientError {
+                    asset_id: Some(asset_id),
+                    error: format_error_chain(&err.without_url()),
+                },
+            };
+            Self::record_asset_read_failure(&mut last_error, failure);
+        }
+        Err(
+            last_error.unwrap_or_else(|| AnalysisError::HttpClientError {
+                asset_id: Some(asset_id),
+                error: "No API keys available".to_owned(),
+            }),
+        )
+    }
+
+    async fn stream_original(
+        mut response: Response,
+        asset_id: Uuid,
+        directory: &Path,
+        max_bytes: u64,
+    ) -> Result<tempfile::TempPath, AnalysisError> {
+        let too_large = || AnalysisError::ProcessingError {
+            asset_id,
+            error: format!("Original file exceeds the configured maximum of {max_bytes} bytes"),
+        };
+        if response
+            .content_length()
+            .is_some_and(|length| length > max_bytes)
+        {
+            return Err(too_large());
+        }
+
+        let io_error = |err: std::io::Error| AnalysisError::ProcessingError {
+            asset_id,
+            error: format_error_chain(&err),
+        };
+        // Keeping partial writes under a temporary name makes retries and cancellation safe.
+        let (std_file, path) = tempfile::NamedTempFile::new_in(directory)
+            .map_err(io_error)?
+            .into_parts();
+        let mut file = File::from_std(std_file);
+        let mut downloaded = 0_u64;
+        while let Some(chunk) =
+            response
+                .chunk()
+                .await
+                .map_err(|err| AnalysisError::HttpClientError {
+                    asset_id: Some(asset_id),
+                    error: format_error_chain(&err.without_url()),
+                })?
+        {
+            downloaded = u64::try_from(chunk.len())
+                .ok()
+                .and_then(|size| downloaded.checked_add(size))
+                .filter(|&total| total <= max_bytes)
+                .ok_or_else(too_large)?;
+            file.write_all(&chunk).await.map_err(io_error)?;
+        }
+        if downloaded == 0 {
+            return Err(AnalysisError::EmptyFile { asset_id });
+        }
+        file.flush().await.map_err(io_error)?;
+        Ok(path)
+    }
+
     /// Gets the raw thumbnail bytes for an asset.
     ///
     /// Calls `GET /api/assets/{id}/thumbnail?size={preview|thumbnail}`
@@ -622,7 +794,8 @@ impl ApiProvider {
     /// # Errors
     /// Returns [`AnalysisError::InvalidConfig`] when the thumbnail URL cannot be built,
     /// [`AnalysisError::HttpClientError`] when the request or the response body transfer fails,
-    /// and [`AnalysisError::HttpError`] when the server answers with a non-success status.
+    /// [`AnalysisError::HttpError`] when the server answers with a non-success status, and
+    /// [`AnalysisError::EmptyFile`] when the thumbnail is empty.
     pub async fn get_thumbnail_bytes(
         &self,
         asset_id: &Uuid,
@@ -639,40 +812,36 @@ impl ApiProvider {
 
         let mut last_error = None;
         for client in &self.clients {
-            let response = client.get(url.clone()).send().await;
-
-            match response {
-                Ok(resp) if resp.status().is_success() => {
-                    let bytes =
-                        resp.bytes()
-                            .await
-                            .map_err(|err| AnalysisError::HttpClientError {
-                                asset_id: Some(*asset_id),
-                                error: format_error_chain(&err),
-                            })?;
-
-                    return Ok(bytes);
-                }
-                Ok(resp) => {
-                    last_error = Some(AnalysisError::HttpError {
-                        status: resp.status(),
-                        subject: Subject::Asset(*asset_id),
-                        response: match resp.text().await {
-                            Ok(text) => text,
-                            Err(err) => {
-                                warn!("Failed to read response body: {err}");
-                                String::new()
-                            }
-                        },
-                    });
-                }
-                Err(err) => {
-                    last_error = Some(AnalysisError::HttpClientError {
+            let failure = match client.get(url.clone()).send().await {
+                Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                    Ok(bytes) if bytes.is_empty() => {
+                        return Err(AnalysisError::EmptyFile {
+                            asset_id: *asset_id,
+                        });
+                    }
+                    Ok(bytes) => return Ok(bytes),
+                    Err(err) => AnalysisError::HttpClientError {
                         asset_id: Some(*asset_id),
-                        error: format_error_chain(&err),
-                    });
-                }
-            }
+                        error: format_error_chain(&err.without_url()),
+                    },
+                },
+                Ok(resp) => AnalysisError::HttpError {
+                    status: resp.status(),
+                    subject: Subject::Asset(*asset_id),
+                    response: match resp.text().await {
+                        Ok(text) => text,
+                        Err(err) => {
+                            warn!("Failed to read response body: {}", err.without_url());
+                            String::new()
+                        }
+                    },
+                },
+                Err(err) => AnalysisError::HttpClientError {
+                    asset_id: Some(*asset_id),
+                    error: format_error_chain(&err.without_url()),
+                },
+            };
+            Self::record_asset_read_failure(&mut last_error, failure);
         }
 
         Err(

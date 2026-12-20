@@ -1,5 +1,5 @@
 use crate::{
-    args::{Interface, OverwritePolicy},
+    args::{Args, Interface, OverwritePolicy},
     error::AnalysisError,
     host_manager::ImageAnalysisResult,
     immich_api::ApiProvider,
@@ -7,13 +7,15 @@ use crate::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use log::{debug, warn};
-use regex::{NoExpand, Regex};
+use regex::Regex;
 use reqwest::{
     StatusCode,
     header::{HeaderMap, HeaderValue, USER_AGENT},
 };
 use std::{borrow::Cow, error::Error, io::Cursor, sync::OnceLock};
 use strsim::levenshtein;
+use tokio::sync::Semaphore;
+use url::Url;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,14 +225,14 @@ pub async fn build_final_description(
         return Ok(ai_wrapped);
     }
 
-    let existing = match existing_description {
+    let mut existing = match existing_description {
         Some(desc) => desc,
         None => match immich_api_provider
             .get_description(&analysis.asset_id)
             .await
         {
             Ok(Some(desc)) => desc,
-            Ok(None) => ai_wrapped.clone(),
+            Ok(None) => return Ok(ai_wrapped),
             Err(err) => {
                 warn!(
                     "Failed to get existing description for asset {}, cannot preserve human text: {}",
@@ -241,14 +243,10 @@ pub async fn build_final_description(
         },
     };
 
-    let re = get_ai_block_pattern();
-    if re.is_match(&existing) {
-        // NoExpand: the model's text may contain `$` (prices, tickers), which `replace`
-        // would otherwise expand as capture-group references.
-        Ok(re
-            .replace(&existing, NoExpand(&format!("\n{ai_wrapped}\n")))
-            .trim()
-            .to_owned())
+    if let Some(block) = get_ai_block_pattern().find(&existing) {
+        // Replace only the matched bytes, without interpreting model text as regex replacements.
+        existing.replace_range(block.range(), &ai_wrapped);
+        Ok(existing)
     } else {
         Ok(format!("{}\n\n{}", existing.trim(), ai_wrapped))
     }
@@ -315,9 +313,9 @@ pub async fn shutdown_signal() {
 /// Validates argument combinations, reporting invalid settings to the user.
 ///
 /// # Errors
-/// Returns an error for API mode without a bearer token or with zero processing
-/// concurrency.
-pub fn validate_args(args: &crate::args::Args) -> Result<(), Box<dyn Error>> {
+/// Returns an error for API mode without a bearer token, invalid processing concurrency,
+/// monitoring with a zero poll interval, or an invalid video configuration when enabled.
+pub fn validate_args(args: &Args) -> Result<(), Box<dyn Error>> {
     if args.api
         && args
             .api_token
@@ -331,6 +329,21 @@ pub fn validate_args(args: &crate::args::Args) -> Result<(), Box<dyn Error>> {
             .to_string()
             .into());
     }
+    if args.max_concurrent > Semaphore::MAX_PERMITS {
+        return Err(rust_i18n::t!(
+            "error.max_concurrent_too_large",
+            max = Semaphore::MAX_PERMITS.to_string()
+        )
+        .to_string()
+        .into());
+    }
+    if args.effective_modes().monitor && args.api_poll_interval == 0 {
+        return Err(rust_i18n::t!("error.api_poll_interval_zero")
+            .to_string()
+            .into());
+    }
+    validate_video_args(args)?;
+
     if args.api && args.queue_capacity > 0 {
         if args.api_max_assets == 0 {
             eprintln!(
@@ -356,6 +369,74 @@ pub fn validate_args(args: &crate::args::Args) -> Result<(), Box<dyn Error>> {
     }
     if args.disable_ai_wrapper && args.effective_overwrite_policy() == OverwritePolicy::MissingAi {
         println!("{}", rust_i18n::t!("warning.disable_ai_wrapper_missing_ai"));
+    }
+    Ok(())
+}
+
+fn validate_video_args(args: &Args) -> Result<(), AnalysisError> {
+    if args.video_hosts.is_empty() {
+        return Ok(());
+    }
+
+    if args.video_model_name.trim().is_empty() {
+        return Err(AnalysisError::InvalidConfig {
+            error: "Video model name cannot be blank when video hosts are configured".to_owned(),
+        });
+    }
+    if args.video_prompt.trim().is_empty() {
+        return Err(AnalysisError::InvalidConfig {
+            error: "Video prompt cannot be blank when video hosts are configured".to_owned(),
+        });
+    }
+    if !(1..=Semaphore::MAX_PERMITS).contains(&args.video_max_concurrent) {
+        return Err(AnalysisError::InvalidConfig {
+            error: format!(
+                "Video concurrency must be between 1 and {}",
+                Semaphore::MAX_PERMITS
+            ),
+        });
+    }
+    if args.video_max_bytes == 0 {
+        return Err(AnalysisError::InvalidConfig {
+            error: "Video max bytes must be greater than zero".to_owned(),
+        });
+    }
+
+    for host in &args.video_hosts {
+        validate_video_host(host)?;
+    }
+    Ok(())
+}
+
+fn validate_video_host(host: &str) -> Result<(), AnalysisError> {
+    if host.trim().is_empty() {
+        return Err(AnalysisError::InvalidConfig {
+            error: "Video host list contains an empty element".to_owned(),
+        });
+    }
+
+    let url = Url::parse(host).map_err(|err| AnalysisError::InvalidConfig {
+        error: format!("Invalid video host URL: {}", format_error_chain(&err)),
+    })?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(AnalysisError::InvalidConfig {
+            error: "Video host must use http or https".to_owned(),
+        });
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(AnalysisError::InvalidConfig {
+            error: "Video host must not include userinfo".to_owned(),
+        });
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(AnalysisError::InvalidConfig {
+            error: "Video host must not include a query or fragment".to_owned(),
+        });
+    }
+    if url.path().trim_end_matches('/').ends_with("/v1") {
+        return Err(AnalysisError::InvalidConfig {
+            error: "Video host must not end with /v1 because /v1/chat/completions is appended automatically".to_owned(),
+        });
     }
     Ok(())
 }

@@ -23,6 +23,19 @@ Reference for environment variables, command line arguments, and behavior settin
 | `IMMICH_ANALYZE_ENRICH_PROMPT` | Enable prompt enrichment with asset metadata | `false` |
 | `IMMICH_ANALYZE_API_POLL_INTERVAL` | API poll interval in seconds | `10` |
 
+### Video analysis (fork builds)
+
+Set `--video-hosts` to enable original-file analysis instead of using the video poster frame. This requires FFmpeg and ffprobe on `PATH` and permission to download originals. Only use trusted hosts: they receive video and audio.
+
+| Docker variable | CLI option | Default |
+|---|---|---|
+| `IMMICH_ANALYZE_VIDEO_HOSTS` | `--video-hosts` (comma-separated OpenAI-compatible origins) | disabled |
+| `IMMICH_ANALYZE_VIDEO_MODEL_NAME` | `--video-model-name` | `Qwen/Qwen3-Omni-30B-A3B-Instruct` |
+| `IMMICH_ANALYZE_VIDEO_API_KEY` | `--video-api-key` | none |
+| `IMMICH_ANALYZE_VIDEO_PROMPT` | `--video-prompt` | describe visible events and audible content |
+| `IMMICH_ANALYZE_VIDEO_MAX_CONCURRENT` | `--video-max-concurrent` | `1` |
+| `IMMICH_ANALYZE_VIDEO_MAX_BYTES` | `--video-max-bytes` | `2147483648` |
+
 ### Application Settings
 
 | Variable | Description | Default |
@@ -32,6 +45,7 @@ Reference for environment variables, command line arguments, and behavior settin
 | `IMMICH_ANALYZE_API_TOKEN` | Bearer token required for analysis; separate from Immich and AI provider keys | none |
 | `IMMICH_ANALYZE_API_MAX_ASSETS` | Maximum asset references accepted per API request | `100` |
 | `IMMICH_ANALYZE_API_MAX_BODY_SIZE` | Maximum size in bytes of the JSON request body accepted by the API | `65536` |
+| `IMMICH_ANALYZE_SKIP_PROCESSED` | Skip assets with any saved description, overriding overwrite flags (`--skip-processed`) | `false` |
 | `IMMICH_ANALYZE_OVERWRITE_EXISTING` | If true, overwrite existing descriptions (alias for `--overwrite-policy all`) | `false` |
 | `IMMICH_ANALYZE_OVERWRITE_POLICY` | Overwrite policy: `none` (skip any with description), `all` (process everything), `missing-ai` (process only if no `[AI]...[/AI]` block). Overrides `IMMICH_ANALYZE_OVERWRITE_EXISTING` | `none` |
 | `IMMICH_ANALYZE_PRESERVE_HUMAN` | If true, preserve human text outside `[AI]...[/AI]` blocks by only replacing the AI block. Incompatible with `--disable-ai-wrapper` | `false` |
@@ -155,6 +169,10 @@ Options:
 > **Docker mode env**: `IMMICH_ANALYZE_MODE` accepts the same modes as a comma-separated combination, e.g. `api,monitor` or `batch,monitor`. The deprecated `combined` value remains functional and expands to `batch,monitor`, but logs a warning.
 
 ## Behavior Notes
+
+- Batch and monitor share one initial scan when enabled together. Duplicate asset IDs across API keys are processed once.
+- A batch finishes the remaining assets after an individual failure, then returns a failure status even with `--no-final-output`. Skips and permanent provider blocks are counted separately. Monitoring continues after an initial batch failure.
+- Temporary preview download failures use `--max-retries` and `--retry-delay-seconds`. A failed description update does not restart analysis.
 
 ### Selective updates and AI wrapper
 

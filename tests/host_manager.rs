@@ -1,7 +1,17 @@
+use axum::{Json, Router, http::StatusCode, routing::post};
 use bytes::Bytes;
 use immich_analyze::{args::Interface, error::AnalysisError, host_manager::HostManager};
-use serde_json::json;
-use std::{num::NonZeroU32, time::Duration};
+use serde_json::{Value, json};
+use std::{
+    error::Error,
+    io::Cursor,
+    num::NonZeroU32,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use uuid::Uuid;
 
 const HOST_A: &str = "http://a.example.com:11434";
@@ -244,4 +254,128 @@ async fn analysis_rejects_undecodable_images_before_contacting_any_host() {
         .expect_err("an undecodable image is rejected during encoding");
 
     assert!(matches!(error, AnalysisError::ProcessingError { .. }));
+}
+
+async fn serve_completions(
+    routes: Router,
+) -> Result<(String, tokio::task::JoinHandle<()>), std::io::Error> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let host = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, routes).await.expect("mock server");
+    });
+    Ok((host, server))
+}
+
+fn video_manager(host: String, attempts: u32) -> Result<HostManager, reqwest::Error> {
+    Ok(HostManager::new(
+        vec![host],
+        Interface::Llamacpp,
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()?,
+        "fixture".to_owned(),
+        2,
+        NonZeroU32::new(attempts),
+        Duration::ZERO,
+        Duration::from_secs(10),
+        None,
+        0,
+    ))
+}
+
+#[tokio::test]
+async fn truncated_video_is_rejected_without_changing_image_completion_behavior()
+-> Result<(), Box<dyn Error>> {
+    let routes = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            if body.pointer("/messages/0/content/0/video_url").is_some() {
+                assert_eq!(
+                    body.pointer("/mm_processor_kwargs/use_audio_in_video")
+                        .and_then(Value::as_bool),
+                    Some(true),
+                );
+            }
+            Json(json!({
+                "choices": [{"message": {"content": "partial model output"}, "finish_reason": "length"}]
+            }))
+        }),
+    );
+    let (host, server) = serve_completions(routes).await?;
+    let manager = video_manager(host, 1)?;
+    let media = tempfile::NamedTempFile::new()?;
+    tokio::fs::write(media.path(), b"transport fixture bytes").await?;
+    let asset_id = Uuid::from_u128(42);
+
+    let video = manager
+        .analyze_video_chunk(asset_id, media.path(), "Describe", true)
+        .await;
+    assert!(matches!(
+        video,
+        Err(AnalysisError::ProcessingError { asset_id: rejected, error })
+            if rejected == asset_id && error.contains("finish_reason=length")
+    ));
+
+    let mut image_png = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2).write_to(&mut image_png, image::ImageFormat::Png)?;
+    let image = manager
+        .analyze_image(Bytes::from(image_png.into_inner()), "Describe", asset_id)
+        .await?;
+    assert_eq!(image.asset_id, asset_id);
+    assert_eq!(image.description, "partial model output");
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn transient_video_failure_retries_the_same_media_payload() -> Result<(), Box<dyn Error>> {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let request_count = Arc::clone(&requests);
+    let routes = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let seen = Arc::clone(&request_count);
+            async move {
+                assert_eq!(
+                    body.pointer("/messages/0/content/0/video_url/url")
+                        .and_then(Value::as_str),
+                    Some("data:video/mp4;base64,bXBk"),
+                );
+                assert_eq!(
+                    body.pointer("/mm_processor_kwargs/use_audio_in_video")
+                        .and_then(Value::as_bool),
+                    Some(false),
+                );
+                if seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"error": "try again"})),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "choices": [{"message": {"content": "  segment description  "}, "finish_reason": "stop"}]
+                        })),
+                    )
+                }
+            }
+        }),
+    );
+    let (host, server) = serve_completions(routes).await?;
+    let manager = video_manager(host, 2)?;
+    let media = tempfile::NamedTempFile::new()?;
+    tokio::fs::write(media.path(), b"mpd").await?;
+    let asset_id = Uuid::from_u128(43);
+
+    let result = manager
+        .analyze_video_chunk(asset_id, media.path(), "Describe", false)
+        .await?;
+    assert_eq!(result.asset_id, asset_id);
+    assert_eq!(result.description, "segment description");
+    assert_eq!(requests.load(Ordering::Relaxed), 2);
+    server.abort();
+    Ok(())
 }

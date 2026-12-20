@@ -12,6 +12,7 @@ use immich_analyze::{
     utils::{
         default_headers, determine_locale, format_error_chain, get_system_locale, validate_args,
     },
+    video_analysis::VideoAnalyzer,
 };
 
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
@@ -51,7 +52,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if args.immich_api_keys.is_empty() {
             return Err("IMMICH_API_KEY required. Set via --immich-api-keys or IMMICH_API_KEY env var (comma-separated for multiple keys)".into());
         }
-        let provider = ApiProvider::new(api_url, &args.immich_api_keys)?;
+        let provider = ApiProvider::new(api_url, &args.immich_api_keys)?
+            .with_video_analysis(!args.video_hosts.is_empty());
         if !args.no_wait_for_immich {
             let timeout_display = if args.wait_timeout == 0 {
                 "∞".to_owned()
@@ -71,7 +73,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "{}",
             rust_i18n::t!(
                 "main.immich_api_connected",
-                api_url = api_url,
                 key_count = args.immich_api_keys.len().to_string()
             )
         );
@@ -82,6 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .timeout(Duration::from_secs(args.timeout))
         .default_headers(default_headers())
         .build()?;
+    let video_analyzer = VideoAnalyzer::from_args(&args, http_client.clone()).await?;
     let host_manager = Arc::new(HostManager::new(
         args.hosts.clone(),
         args.interface,
@@ -117,7 +119,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runner = Runner::spawn(
         args.clone(),
         Arc::clone(&immich_api_provider),
-        Arc::clone(&host_manager),
+        host_manager,
+        video_analyzer,
     );
 
     let all_modes_succeeded = run_modes(args, immich_api_provider, runner, modes).await;
@@ -161,9 +164,17 @@ async fn run_modes(
     runner: Runner,
     modes: Modes,
 ) -> bool {
+    // Use the same snapshot for the initial batch and the monitor baseline.
+    let (sender, receiver) = if modes.batch && modes.monitor {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let batch_fut = async {
         if modes.batch
-            && let Err(err) = batch::run(&args, &immich_api_provider, runner.clone()).await
+            && let Err(err) =
+                batch::run(&args, &immich_api_provider, runner.clone(), receiver).await
         {
             eprintln!(
                 "{}",
@@ -180,7 +191,14 @@ async fn run_modes(
 
     let monitor_fut = async {
         if modes.monitor {
-            run_monitor_mode(&args, Arc::clone(&immich_api_provider), runner.clone()).await;
+            println!("{}", rust_i18n::t!("main.monitor_mode_activated"));
+            monitor::run(
+                &immich_api_provider,
+                args.api_poll_interval,
+                runner.clone(),
+                sender,
+            )
+            .await;
         }
     };
 
@@ -200,9 +218,4 @@ async fn run_modes(
 
     let (batch_ok, (), api_ok) = tokio::join!(batch_fut, monitor_fut, api_fut);
     batch_ok && api_ok
-}
-
-async fn run_monitor_mode(args: &Args, immich_api_provider: Arc<ApiProvider>, runner: Runner) {
-    println!("{}", rust_i18n::t!("main.monitor_mode_activated"));
-    monitor::run(immich_api_provider, args.api_poll_interval, runner).await;
 }

@@ -76,6 +76,9 @@ pub struct Args {
     /// Maximum size in bytes of the JSON request body accepted by the API (0 = no limit)
     #[arg(long, default_value_t = 64 * 1024)]
     pub api_max_body_size: usize,
+    /// Skip assets with any saved description (AI or human). Takes precedence over overwrite settings.
+    #[arg(long, env = "IMMICH_ANALYZE_SKIP_PROCESSED")]
+    pub skip_processed: bool,
     /// Overwrite existing asset descriptions (process all assets regardless of existing descriptions) (same as --overwrite-policy all)
     #[arg(short, long)]
     pub overwrite_existing: bool,
@@ -128,6 +131,32 @@ pub struct Args {
         default_value_if("interface", "openrouter", "https://openrouter.ai/api")
     )]
     pub hosts: Vec<String>,
+    /// Host URLs for video analysis (`OpenAI`-compatible servers)
+    #[arg(long, value_delimiter = ',')]
+    pub video_hosts: Vec<String>,
+    /// Model name for video analysis
+    #[arg(long, default_value = "Qwen/Qwen3-Omni-30B-A3B-Instruct")]
+    pub video_model_name: String,
+    /// API key for video host authentication
+    #[arg(long, env = "IMMICH_ANALYZE_VIDEO_API_KEY", hide_env_values = true)]
+    pub video_api_key: Option<String>,
+    /// Prompt for generating video description
+    #[arg(
+        long,
+        default_value = concat!(
+            "Describe the visible events and audible content of this video segment for search. ",
+            "Include intelligible speech, music, and environmental sounds when present. ",
+            "Distinguish what is visible from what is heard, and do not invent uncertain details. ",
+            "Return only a concise description."
+        )
+    )]
+    pub video_prompt: String,
+    /// Maximum number of concurrent video requests
+    #[arg(long, default_value_t = 1)]
+    pub video_max_concurrent: usize,
+    /// Maximum original video size in bytes
+    #[arg(long, default_value_t = 2_147_483_648)]
+    pub video_max_bytes: u64,
     #[expect(clippy::doc_markdown)]
     /// API key for authentication (llama.cpp server or OpenRouter)
     #[arg(long, env = "IMMICH_ANALYZE_API_KEY", hide_env_values = true)]
@@ -212,6 +241,9 @@ impl Args {
 
     #[must_use]
     pub fn effective_overwrite_policy(&self) -> OverwritePolicy {
+        if self.skip_processed {
+            return OverwritePolicy::None;
+        }
         match self.overwrite_policy {
             Some(policy) => policy,
             None if self.overwrite_existing => OverwritePolicy::All,
